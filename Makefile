@@ -5,7 +5,7 @@ BUILD := build
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c11 -Wall -Wextra -Wno-unused-parameter -Iinclude -I$(BUILD) \
           $(shell pkg-config --cflags wayland-client libudev)
-LDFLAGS += $(shell pkg-config --libs wayland-client libudev) -lpthread -lm
+LDFLAGS += $(shell pkg-config --libs wayland-client libudev) -lpthread -lm -ldl
 
 PROTO_XML := protocols/wlr-layer-shell-unstable-v1.xml
 PROTO_H := $(BUILD)/wlr-layer-shell-unstable-v1-client-protocol.h

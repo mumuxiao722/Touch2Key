@@ -4,6 +4,7 @@
 #include "probe.h"
 #include "render.h"
 #include "util.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -313,11 +314,21 @@ static const struct wl_registry_listener reg_listener = {
     .global_remove = reg_global_remove,
 };
 
+static bool touch_recent(const struct t2k_overlay *ov)
+{
+    if (!ov) return false;
+    if (ov->active_touch_count > 0) return true;
+    return ov->last_touch_ms != 0 &&
+           t2k_mono_ms() < ov->last_touch_ms + 150;
+}
+
 static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
                        struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
     (void)touch; (void)serial; (void)time; (void)surface;
     struct t2k_overlay *ov = data;
+    ov->ext_pointer_active = false;
+    ov->last_touch_ms = t2k_mono_ms();
     ov->active_touch_count++;
     if (ov->touch_cb.down)
         ov->touch_cb.down(ov->touch_cb.ud, id,
@@ -329,6 +340,8 @@ static void touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32
 {
     (void)touch; (void)serial; (void)time;
     struct t2k_overlay *ov = data;
+    ov->ext_pointer_active = false;
+    ov->last_touch_ms = t2k_mono_ms();
     if (ov->active_touch_count > 0) ov->active_touch_count--;
     if (ov->touch_cb.up) ov->touch_cb.up(ov->touch_cb.ud, id);
 }
@@ -338,6 +351,8 @@ static void touch_motion(void *data, struct wl_touch *touch, uint32_t time, int3
 {
     (void)touch; (void)time;
     struct t2k_overlay *ov = data;
+    ov->ext_pointer_active = false;
+    ov->last_touch_ms = t2k_mono_ms();
     if (ov->touch_cb.move)
         ov->touch_cb.move(ov->touch_cb.ud, id,
                           surface_to_native_x(ov, wl_fixed_to_double(x)),
@@ -355,6 +370,8 @@ static void touch_cancel(void *data, struct wl_touch *touch)
 {
     (void)touch;
     struct t2k_overlay *ov = data;
+    ov->ext_pointer_active = false;
+    ov->last_touch_ms = t2k_mono_ms();
     ov->active_touch_count = 0;
     if (ov->touch_cb.cancel) ov->touch_cb.cancel(ov->touch_cb.ud);
 }
@@ -367,11 +384,76 @@ static const struct wl_touch_listener touch_listener = {
     .cancel = touch_cancel,
 };
 
+static void bridge_external_pointer(struct t2k_overlay *ov, double nx, double ny)
+{
+    if (!ov || !ov->configured || ov->width <= 0 || ov->height <= 0) return;
+    if (nx < 0) nx = 0;
+    if (ny < 0) ny = 0;
+    if (nx > ov->width - 1) nx = ov->width - 1;
+    if (ny > ov->height - 1) ny = ov->height - 1;
+    ov->last_ptr_x = nx;
+    ov->last_ptr_y = ny;
+    ov->have_ptr_pos = true;
+    ov->ext_pointer_active = true;
+    if (!ov->vpointer) return;
+    /* Re-anchor the input-region hole to the real pointer and make the
+     * compositor re-hit-test underneath it via the virtual pointer.  Both
+     * requests go over this same wl_display connection, so the surface
+     * commit (new hole) is processed before the synthetic motion. */
+    t2k_overlay_set_pointer_hole(ov, true, nx, ny);
+    t2k_overlay_vpointer_motion_absolute(ov, nx, ny);
+}
+
+static bool vptr_event_is_self(const struct t2k_overlay *ov, double nx, double ny)
+{
+    if (!ov || !ov->vptr_expected_valid) return false;
+    uint64_t now = t2k_mono_ms();
+    if (now > ov->last_vptr_ms + 150) return false;
+    return fabs(nx - ov->vptr_expected_x) <= 4.0 &&
+           fabs(ny - ov->vptr_expected_y) <= 4.0;
+}
+
+static void note_vptr_target(struct t2k_overlay *ov, double x, double y)
+{
+    if (!ov) return;
+    ov->vptr_expected_x = x;
+    ov->vptr_expected_y = y;
+    ov->vptr_expected_valid = true;
+    ov->last_vptr_ms = t2k_mono_ms();
+}
+
 static void ov_ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
                          struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y)
 {
-    (void)p; (void)serial; (void)surface; (void)x; (void)y;
-    ((struct t2k_overlay *)data)->pointer_on_overlay = true;
+    (void)p; (void)serial; (void)surface;
+    struct t2k_overlay *ov = data;
+    double nx = surface_to_native_x(ov, wl_fixed_to_double(x));
+    double ny = surface_to_native_y(ov, wl_fixed_to_double(y));
+    if (touch_recent(ov)) {
+        if (ov->touch_probe_mode) {
+            ov->touch_probe_x = nx;
+            ov->touch_probe_y = ny;
+            ov->touch_probe_pending = true;
+            return;
+        }
+        if (vptr_event_is_self(ov, nx, ny)) return;
+        /* External mouse entered/remained over overlay while a touch control
+         * (e.g. joystick) is held: record it so subsequent motion/buttons are
+         * bridged instead of being dropped for the whole touch duration. */
+        ov->pointer_on_overlay = true;
+        ov->last_ptr_x = nx;
+        ov->last_ptr_y = ny;
+        ov->have_ptr_pos = true;
+        return;
+    }
+    ov->pointer_on_overlay = true;
+    /* Record the host pointer position, but do not warp/hole-move yet: the
+     * initial enter happens at session startup (often at the desktop corner)
+     * and must not pull the initial cursor away from the screen center.
+     * Actual external pointer motion/buttons will bridge it. */
+    ov->last_ptr_x = nx;
+    ov->last_ptr_y = ny;
+    ov->have_ptr_pos = true;
 }
 static void ov_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface)
 {
@@ -379,11 +461,42 @@ static void ov_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, stru
     ((struct t2k_overlay *)data)->pointer_on_overlay = false;
 }
 static void ov_ptr_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
-{ (void)data; (void)p; (void)t; (void)x; (void)y; }
+{
+    (void)p; (void)t;
+    struct t2k_overlay *ov = data;
+    double nx = surface_to_native_x(ov, wl_fixed_to_double(x));
+    double ny = surface_to_native_y(ov, wl_fixed_to_double(y));
+    if (touch_recent(ov)) {
+        if (ov->touch_probe_mode) {
+            ov->touch_probe_x = nx;
+            ov->touch_probe_y = ny;
+            ov->touch_probe_pending = true;
+            return;
+        }
+        if (vptr_event_is_self(ov, nx, ny)) return;
+    }
+    bridge_external_pointer(ov, nx, ny);
+}
 static void ov_ptr_button(void *data, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st)
-{ (void)data; (void)p; (void)s; (void)t; (void)b; (void)st; }
+{
+    (void)p; (void)s; (void)t;
+    struct t2k_overlay *ov = data;
+    if (touch_recent(ov) && ov->touch_probe_mode) return;
+    if (!ov->vpointer) return;
+    if (ov->have_ptr_pos)
+        bridge_external_pointer(ov, ov->last_ptr_x, ov->last_ptr_y);
+    t2k_overlay_vpointer_button(ov, b, st == WL_POINTER_BUTTON_STATE_PRESSED);
+}
 static void ov_ptr_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v)
-{ (void)data; (void)p; (void)t; (void)a; (void)v; }
+{
+    (void)p; (void)t;
+    struct t2k_overlay *ov = data;
+    if (touch_recent(ov) && ov->touch_probe_mode) return;
+    if (!ov->vpointer) return;
+    if (ov->have_ptr_pos)
+        bridge_external_pointer(ov, ov->last_ptr_x, ov->last_ptr_y);
+    t2k_overlay_vpointer_axis(ov, a, wl_fixed_to_double(v));
+}
 static void ov_ptr_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
 static void ov_ptr_axis_source(void *data, struct wl_pointer *p, uint32_t a) { (void)data; (void)p; (void)a; }
 static void ov_ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
@@ -617,6 +730,72 @@ static bool load_system_left_ptr(unsigned char **out, int *w, int *h,
     return true;
 }
 
+static bool ensure_soft_cursor_surface(struct t2k_overlay *ov)
+{
+    if (!ov || !ov->compositor || !ov->subcompositor || !ov->surface)
+        return false;
+    if (ov->soft_sub && ov->soft_surface)
+        return true;
+    struct wl_surface *surf = wl_compositor_create_surface((struct wl_compositor *)ov->compositor);
+    if (!surf) return false;
+    struct wl_region *empty = wl_compositor_create_region((struct wl_compositor *)ov->compositor);
+    if (empty) {
+        wl_surface_set_input_region(surf, empty);
+        wl_region_destroy(empty);
+    }
+    struct wl_subsurface *sub = wl_subcompositor_get_subsurface(
+        (struct wl_subcompositor *)ov->subcompositor, surf,
+        (struct wl_surface *)ov->surface);
+    if (!sub) {
+        wl_surface_destroy(surf);
+        return false;
+    }
+    wl_subsurface_set_desync(sub);
+    ov->soft_sub = sub;
+    ov->soft_surface = surf;
+    return true;
+}
+
+static bool set_soft_cursor_image(struct t2k_overlay *ov, const uint32_t *pixels,
+                                  int w, int h, int hx, int hy)
+{
+    if (!ov || !pixels || w <= 0 || h <= 0 || w > 512 || h > 512)
+        return false;
+    if (!ensure_soft_cursor_surface(ov)) return false;
+    const int stride = w * 4;
+    size_t sz = (size_t)stride * (size_t)h;
+    int fd = memfd_create("touch2key-cursor", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    if (ftruncate(fd, (off_t)sz) < 0) { close(fd); return false; }
+    void *data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) { close(fd); return false; }
+    memcpy(data, pixels, sz);
+    struct wl_shm_pool *pool = wl_shm_create_pool((struct wl_shm *)ov->shm, fd, (int32_t)sz);
+    close(fd);
+    if (!pool) { munmap(data, sz); return false; }
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!buf) { munmap(data, sz); return false; }
+    wl_surface_attach((struct wl_surface *)ov->soft_surface, buf, 0, 0);
+    wl_surface_damage_buffer((struct wl_surface *)ov->soft_surface, 0, 0, w, h);
+    wl_surface_commit((struct wl_surface *)ov->soft_surface);
+    if (ov->soft_buffer)
+        wl_buffer_destroy((struct wl_buffer *)ov->soft_buffer);
+    if (ov->soft_data && ov->soft_size)
+        munmap(ov->soft_data, ov->soft_size);
+    ov->soft_buffer = buf;
+    ov->soft_data = data;
+    ov->soft_size = sz;
+    ov->soft_w = w;
+    ov->soft_h = h;
+    ov->soft_hx = hx;
+    ov->soft_hy = hy;
+    ov->soft_px = -9999;
+    ov->soft_py = -9999;
+    ov->soft_cursor_mapped = true;
+    return true;
+}
+
 static bool create_soft_cursor(struct t2k_overlay *ov)
 {
     if (!ov || !ov->compositor || !ov->subcompositor || !ov->shm || !ov->surface)
@@ -626,54 +805,21 @@ static bool create_soft_cursor(struct t2k_overlay *ov)
     size_t sz;
     if (!load_system_left_ptr(&pixels, &size_w, &size_h, &hx, &hy, &sz) || !pixels)
         return false;
-    const int stride = size_w * 4;
-    int fd = memfd_create("touch2key-cursor", MFD_CLOEXEC);
-    if (fd < 0) { free(pixels); return false; }
-    if (ftruncate(fd, (off_t)sz) < 0) { close(fd); free(pixels); return false; }
-    void *data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (data == MAP_FAILED) { close(fd); free(pixels); return false; }
-    memcpy(data, pixels, sz);
+    bool ok = set_soft_cursor_image(ov, (const uint32_t *)pixels, size_w, size_h, hx, hy);
     free(pixels);
-    struct wl_shm_pool *pool = wl_shm_create_pool((struct wl_shm *)ov->shm, fd, (int32_t)sz);
-    close(fd);
-    if (!pool) { munmap(data, sz); return false; }
-    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, size_w, size_h, stride, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    if (!buf) { munmap(data, sz); return false; }
-    struct wl_surface *surf = wl_compositor_create_surface((struct wl_compositor *)ov->compositor);
-    if (!surf) { wl_buffer_destroy(buf); munmap(data, sz); return false; }
-    struct wl_region *empty = wl_compositor_create_region((struct wl_compositor *)ov->compositor);
-    if (empty) {
-        wl_surface_set_input_region(surf, empty);
-        wl_region_destroy(empty);
-    }
-    struct wl_subsurface *sub = wl_subcompositor_get_subsurface(
-        (struct wl_subcompositor *)ov->subcompositor, surf,
-        (struct wl_surface *)ov->surface);
-    if (!sub) { wl_surface_destroy(surf); wl_buffer_destroy(buf); munmap(data, sz); return false; }
-    wl_subsurface_set_desync(sub);
-    ov->soft_sub = sub;
-    ov->soft_surface = surf;
-    ov->soft_buffer = buf;
-    ov->soft_data = data;
-    ov->soft_size = sz;
-    ov->soft_w = size_w;
-    ov->soft_h = size_h;
-    ov->soft_hx = hx;
-    ov->soft_hy = hy;
-    ov->soft_px = -9999;
-    ov->soft_py = -9999;
-    ov->soft_cursor_mapped = false;
-    return true;
+    return ok;
 }
 
 static void update_soft_cursor(struct t2k_overlay *ov, double x, double y)
 {
     if (!ov || ov->compositor_cursor) return;
     if (!ov->configured || ov->closed || ov->failed) return;
-    if (!ov->soft_sub) {
+    if (!ov->soft_sub || !ov->soft_buffer) {
         if (!create_soft_cursor(ov)) return;
     }
+    ov->soft_x = x;
+    ov->soft_y = y;
+    ov->soft_pos_valid = true;
     int px = (int)lround(x) - ov->soft_hx;
     int py = (int)lround(y) - ov->soft_hy;
     if (px < 0) px = 0;
@@ -695,6 +841,192 @@ static void update_soft_cursor(struct t2k_overlay *ov, double x, double y)
     wl_subsurface_set_position((struct wl_subsurface *)ov->soft_sub, px, py);
     wl_surface_commit((struct wl_surface *)ov->surface);
     wl_display_flush((struct wl_display *)ov->display);
+}
+
+struct t2k_xcursor_image {
+    short x, y;
+    unsigned short width, height;
+    unsigned short xhot, yhot;
+    unsigned long cursor_serial;
+    unsigned long *pixels;
+    char *atom;
+    char *name;
+};
+
+static void *g_x11_lib;
+static void *g_xfixes_lib;
+static void *g_x11_display;
+static void *(*g_x11_open_display)(const char *);
+static int (*g_x11_close_display)(void *);
+static void (*g_x11_free)(void *);
+static struct t2k_xcursor_image *(*g_xfixes_get_image)(void *);
+static bool g_xfixes_attempted;
+static bool g_xfixes_ok;
+
+static int soft_cursor_target_px(void)
+{
+    const char *tgt = getenv("T2K_CURSOR_TARGET_PX");
+    if (tgt && atoi(tgt) > 0) {
+        int v = atoi(tgt);
+        return v > 512 ? 512 : v;
+    }
+    int want = 24;
+    const char *env_size = getenv("XCURSOR_SIZE");
+    if (env_size && atoi(env_size) > 0) want = atoi(env_size);
+    else {
+        char szbuf[32];
+        gsettings_get_line("cursor-size", szbuf, sizeof(szbuf));
+        if (atoi(szbuf) > 0) want = atoi(szbuf);
+    }
+    const char *cscale_env = getenv("T2K_CURSOR_SCALE");
+    if (cscale_env && *cscale_env) {
+        double cs = atof(cscale_env);
+        if (cs > 0.01 && cs < 16.0)
+            want = (int)lround((double)want * cs);
+    }
+    if (want < 8) want = 8;
+    if (want > 512) want = 512;
+    return want;
+}
+
+static uint32_t *scale_cursor_argb(const uint32_t *src, int sw, int sh, int dw, int dh)
+{
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
+    uint32_t *dst = malloc((size_t)dw * (size_t)dh * sizeof(uint32_t));
+    if (!dst) return NULL;
+    for (int y = 0; y < dh; y++) {
+        double fy = ((double)y + 0.5) * (double)sh / (double)dh - 0.5;
+        int sy0 = (int)floor(fy);
+        double wy = fy - (double)sy0;
+        int sy1 = sy0 + 1;
+        int cy0 = sy0 < 0 ? 0 : (sy0 >= sh ? sh - 1 : sy0);
+        int cy1 = sy1 < 0 ? 0 : (sy1 >= sh ? sh - 1 : sy1);
+        for (int x = 0; x < dw; x++) {
+            double fx = ((double)x + 0.5) * (double)sw / (double)dw - 0.5;
+            int sx0 = (int)floor(fx);
+            double wx = fx - (double)sx0;
+            int sx1 = sx0 + 1;
+            int cx0 = sx0 < 0 ? 0 : (sx0 >= sw ? sw - 1 : sx0);
+            int cx1 = sx1 < 0 ? 0 : (sx1 >= sw ? sw - 1 : sx1);
+            uint32_t p00 = src[(size_t)cy0 * sw + cx0];
+            uint32_t p10 = src[(size_t)cy0 * sw + cx1];
+            uint32_t p01 = src[(size_t)cy1 * sw + cx0];
+            uint32_t p11 = src[(size_t)cy1 * sw + cx1];
+            double w00 = (1.0 - wx) * (1.0 - wy);
+            double w10 = wx * (1.0 - wy);
+            double w01 = (1.0 - wx) * wy;
+            double w11 = wx * wy;
+            uint32_t out_ch[4];
+            for (int c = 0; c < 4; c++) {
+                int shift = (c == 0) ? 24 : (c == 1) ? 16 : (c == 2) ? 8 : 0;
+                double v = ((p00 >> shift) & 255u) * w00 +
+                           ((p10 >> shift) & 255u) * w10 +
+                           ((p01 >> shift) & 255u) * w01 +
+                           ((p11 >> shift) & 255u) * w11;
+                int iv = (int)lround(v);
+                if (iv < 0) iv = 0;
+                if (iv > 255) iv = 255;
+                out_ch[c] = (uint32_t)iv;
+            }
+            /* Premultiplied RGB must never exceed alpha. */
+            if (out_ch[1] > out_ch[0]) out_ch[1] = out_ch[0];
+            if (out_ch[2] > out_ch[0]) out_ch[2] = out_ch[0];
+            if (out_ch[3] > out_ch[0]) out_ch[3] = out_ch[0];
+            dst[(size_t)y * dw + x] = (out_ch[0] << 24) | (out_ch[1] << 16) |
+                                      (out_ch[2] << 8) | out_ch[3];
+        }
+    }
+    return dst;
+}
+
+static void sync_xcursor_image(struct t2k_overlay *ov, int *out_x, int *out_y,
+                               bool *out_pos)
+{
+    if (out_pos) *out_pos = false;
+    if (!ov || ov->compositor_cursor) return;
+    if (!g_xfixes_attempted) {
+        g_xfixes_attempted = true;
+        g_x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+        g_xfixes_lib = dlopen("libXfixes.so.3", RTLD_LAZY | RTLD_LOCAL);
+        if (g_x11_lib && g_xfixes_lib) {
+            g_x11_open_display = (void *(*)(const char *))dlsym(g_x11_lib, "XOpenDisplay");
+            g_x11_close_display = (int (*)(void *))dlsym(g_x11_lib, "XCloseDisplay");
+            g_x11_free = (void (*)(void *))dlsym(g_x11_lib, "XFree");
+            g_xfixes_get_image = (struct t2k_xcursor_image *(*)(void *))dlsym(g_xfixes_lib, "XFixesGetCursorImage");
+            if (g_x11_open_display && g_x11_close_display && g_x11_free && g_xfixes_get_image) {
+                g_x11_display = g_x11_open_display(NULL);
+                if (g_x11_display) g_xfixes_ok = true;
+            }
+        }
+        if (!g_xfixes_ok) return;
+    }
+    if (!g_xfixes_ok || !g_x11_display) return;
+    struct t2k_xcursor_image *im = g_xfixes_get_image(g_x11_display);
+    if (!im) return;
+    if (out_pos) {
+        *out_x = (int)im->x;
+        *out_y = (int)im->y;
+        *out_pos = true;
+    }
+    bool valid = im->width > 0 && im->height > 0 &&
+                 im->width < 512 && im->height < 512 && im->pixels;
+    if (valid && ov->soft_pos_valid &&
+        (!ov->soft_serial_valid || ov->soft_serial != (unsigned long)im->cursor_serial)) {
+        int sw = (int)im->width, sh = (int)im->height;
+        size_t n = (size_t)sw * (size_t)sh;
+        uint32_t *src = malloc(n * sizeof(*src));
+        if (src) {
+            for (size_t i = 0; i < n; i++)
+                src[i] = (uint32_t)im->pixels[i];
+            uint32_t *out = src;
+            int ow = sw, oh = sh;
+            int ohx = im->xhot, ohy = im->yhot;
+            int target = soft_cursor_target_px();
+            int maxdim = sw > sh ? sw : sh;
+            if (target > 0 && maxdim > 0 && maxdim != target) {
+                double f = (double)target / (double)maxdim;
+                int dw = (int)lround((double)sw * f);
+                int dh = (int)lround((double)sh * f);
+                if (dw < 1) dw = 1;
+                if (dh < 1) dh = 1;
+                if (dw <= 512 && dh <= 512) {
+                    uint32_t *scaled = scale_cursor_argb(src, sw, sh, dw, dh);
+                    if (scaled) {
+                        out = scaled;
+                        ow = dw;
+                        oh = dh;
+                        ohx = (int)lround((double)im->xhot * (double)dw / (double)sw);
+                        ohy = (int)lround((double)im->yhot * (double)dh / (double)sh);
+                        if (ohx < 0) ohx = 0;
+                        if (ohy < 0) ohy = 0;
+                        if (ohx >= dw) ohx = dw - 1;
+                        if (ohy >= dh) ohy = dh - 1;
+                    }
+                }
+            }
+            if (set_soft_cursor_image(ov, out, ow, oh, ohx, ohy)) {
+                ov->soft_serial = (unsigned long)im->cursor_serial;
+                ov->soft_serial_valid = true;
+                if (ov->soft_pos_valid)
+                    update_soft_cursor(ov, ov->soft_x, ov->soft_y);
+            }
+            if (out != src) free(out);
+            free(src);
+        }
+    }
+    g_x11_free(im);
+}
+
+void t2k_overlay_poll_soft_cursor(struct t2k_overlay *ov)
+{
+    if (!ov || ov->compositor_cursor) return;
+    uint64_t now = t2k_mono_ms();
+    if (ov->last_soft_poll_ms && now < ov->last_soft_poll_ms + 40) return;
+    ov->last_soft_poll_ms = now;
+    /* Mirror only the cursor image/shape from XWayland; never overwrite the
+     * software cursor position from the X cursor: native Wayland apps do not
+     * move XWayland's pointer, so that would pull the cursor back to center. */
+    sync_xcursor_image(ov, NULL, NULL, NULL);
 }
 
 static void render_now(struct t2k_overlay *ov)
@@ -926,6 +1258,14 @@ bool t2k_overlay_pointer_on_overlay(const struct t2k_overlay *ov)
     return ov && ov->pointer_on_overlay;
 }
 
+bool t2k_overlay_get_pointer_pos(const struct t2k_overlay *ov, double *x, double *y)
+{
+    if (!ov || !ov->pointer_hole_active) return false;
+    if (x) *x = ov->pointer_hole_x;
+    if (y) *y = ov->pointer_hole_y;
+    return true;
+}
+
 bool t2k_overlay_touch_active(const struct t2k_overlay *ov)
 {
     return ov && ov->active_touch_count > 0;
@@ -947,6 +1287,22 @@ void t2k_overlay_set_compositor_cursor(struct t2k_overlay *ov, bool use)
     if (!ov) return;
     ov->compositor_cursor = use;
     if (use) destroy_soft_cursor(ov);
+}
+
+void t2k_overlay_set_touch_probe_mode(struct t2k_overlay *ov, bool enable)
+{
+    if (!ov) return;
+    ov->touch_probe_mode = enable;
+    ov->touch_probe_pending = false;
+}
+
+bool t2k_overlay_take_touch_probe_pos(struct t2k_overlay *ov, double *x, double *y)
+{
+    if (!ov || !ov->touch_probe_pending) return false;
+    ov->touch_probe_pending = false;
+    if (x) *x = ov->touch_probe_x;
+    if (y) *y = ov->touch_probe_y;
+    return true;
 }
 
 void t2k_overlay_set_forward_touch(struct t2k_overlay *ov, bool enable)
@@ -998,13 +1354,54 @@ void t2k_overlay_vpointer_motion_absolute(struct t2k_overlay *ov, double x, doub
     if (y < 0) y = 0;
     if (x > ov->width) x = ov->width;
     if (y > ov->height) y = ov->height;
+    /* Use sub-pixel precision in the normalized extent so surface-local
+     * coordinates received from the compositor round-trip without a
+     * spurious relative-motion delta on pointer-locked compositors. */
+    const double q = 256.0;
     uint32_t t = (uint32_t)t2k_mono_ms();
     zwlr_virtual_pointer_v1_motion_absolute((struct zwlr_virtual_pointer_v1 *)ov->vpointer,
-                                            t, (uint32_t)lround(x), (uint32_t)lround(y),
-                                            (uint32_t)ov->width, (uint32_t)ov->height);
+                                            t,
+                                            (uint32_t)llround(x * q),
+                                            (uint32_t)llround(y * q),
+                                            (uint32_t)(ov->width * q),
+                                            (uint32_t)(ov->height * q));
     zwlr_virtual_pointer_v1_frame((struct zwlr_virtual_pointer_v1 *)ov->vpointer);
     wl_display_flush((struct wl_display *)ov->display);
+    note_vptr_target(ov, x, y);
     update_soft_cursor(ov, x, y);
+}
+
+/* Relative motion is required for games using relative-pointer / raw-motion
+ * mouse look: compositors emit relative-pointer events from relative pointer
+ * motion, while absolute warps only move the desktop cursor.  The caller
+ * updates the input-region hole and software cursor after this request. */
+void t2k_overlay_vpointer_motion_relative(struct t2k_overlay *ov, double dx, double dy)
+{
+    if (!ov || !ov->vpointer) return;
+    if (dx == 0.0 && dy == 0.0) return;
+    /* Callers pass native-canvas deltas; Wayland pointer motion is in
+     * compositor logical/surface coordinates.  On native layer-shell with
+     * output scale != 1 (e.g. Sway scale 2), convert native pixels to logical
+     * units before injecting. */
+    double sx = (ov->width > 0 && ov->surface_w > 0)
+        ? (double)ov->surface_w / (double)ov->width : 1.0;
+    double sy = (ov->height > 0 && ov->surface_h > 0)
+        ? (double)ov->surface_h / (double)ov->height : 1.0;
+    uint32_t t = (uint32_t)t2k_mono_ms();
+    zwlr_virtual_pointer_v1_motion((struct zwlr_virtual_pointer_v1 *)ov->vpointer,
+                                   t, wl_fixed_from_double(dx * sx),
+                                   wl_fixed_from_double(dy * sy));
+    zwlr_virtual_pointer_v1_frame((struct zwlr_virtual_pointer_v1 *)ov->vpointer);
+    wl_display_flush((struct wl_display *)ov->display);
+    if (ov->vptr_expected_valid) {
+        double nx = ov->vptr_expected_x + dx;
+        double ny = ov->vptr_expected_y + dy;
+        if (nx < 0) nx = 0;
+        if (ny < 0) ny = 0;
+        if (ov->width > 0 && nx > ov->width - 1) nx = ov->width - 1;
+        if (ov->height > 0 && ny > ov->height - 1) ny = ov->height - 1;
+        note_vptr_target(ov, nx, ny);
+    }
 }
 
 void t2k_overlay_vpointer_button(struct t2k_overlay *ov, uint32_t button, bool pressed)

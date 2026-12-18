@@ -30,6 +30,7 @@
 #include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_signal = 0;
@@ -104,6 +105,10 @@ struct inner_runtime {
     int npbtn;
     bool defer_vpointer_on_touch;
     bool sway_touch_passthrough;
+    bool use_compositor_cursor;
+    bool native_layer_shell;
+    uint64_t cursor_nudge_until_ms;
+    uint64_t next_cursor_nudge_ms;
     struct t2k_vtouch vtouch;
     bool vtouch_opened;
     struct {
@@ -215,6 +220,22 @@ static void ov_touch_move(void *ud, int id, double x, double y)
     t2k_input_touch_move(&rt->input, id, x, y);
     ov_touch_flush(rt);
 }
+static void restore_compositor_cursor(struct inner_runtime *rt)
+{
+    if (!rt->use_compositor_cursor || !rt->vcur_init) return;
+    /* Native Sway moves the physical touch device to a separate seat; touching
+     * controls must not synthesize pointer motion on the main seat (Sway also
+     * turns absolute motion into a relative delta). */
+    if (rt->native_layer_shell) return;
+    if (!t2k_overlay_has_virtual_pointer(&rt->overlay)) return;
+    /* Reassert the pointer at its current virtual position.  Re-sending an
+     * absolute warp makes the compositor re-run pointer focus/cursor
+     * handling (notably after touch input hid the cursor) without moving
+     * the visible cursor. */
+    t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+    t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+}
+
 static void ov_touch_up(void *ud, int id)
 {
     struct inner_runtime *rt = ud;
@@ -228,11 +249,13 @@ static void ov_touch_up(void *ud, int id)
             } else {
                 rt->fwd[fi].pending_up = true;
             }
+            restore_compositor_cursor(rt);
             return;
         }
     }
     t2k_input_touch_up(&rt->input, id);
     ov_touch_flush(rt);
+    restore_compositor_cursor(rt);
 }
 static void ov_touch_cancel(void *ud)
 {
@@ -248,6 +271,7 @@ static void ov_touch_cancel(void *ud)
     }
     t2k_input_touch_cancel(&rt->input);
     ov_touch_flush(rt);
+    restore_compositor_cursor(rt);
 }
 static void ov_touch_frame(void *ud)
 {
@@ -276,6 +300,8 @@ static void spawn_game(struct inner_runtime *rt, const char *cmd)
         _exit(127);
     }
     rt->game_pid = pid;
+    rt->cursor_nudge_until_ms = t2k_mono_ms() + 20000;
+    rt->next_cursor_nudge_ms = t2k_mono_ms() + 300;
     T2K_INFO("game spawned pid=%d cmd=%s", (int)pid, cmd);
     printf("GAME_SPAWNED pid=%d\n", (int)pid);
     fflush(stdout);
@@ -315,12 +341,47 @@ static void flush_pending_buttons(struct inner_runtime *rt)
     bool expired = now >= rt->pbtn[0].deadline_ms;
     if (on_overlay && !expired) return;
     if (!on_overlay) {
+        if (rt->native_layer_shell) {
+            /* Re-anchor pointer focus at the current cursor position before
+             * delivering explicit mouse-button actions; absolute motion at
+             * the same position produces a zero relative delta. */
+            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+        }
         for (int i = 0; i < rt->npbtn; i++)
             t2k_overlay_vpointer_button(&rt->overlay, rt->pbtn[i].button, rt->pbtn[i].pressed);
     }
     /* if expired while pointer never left overlay (cursor over a control),
      * drop the click rather than leaking it to the overlay */
     rt->npbtn = 0;
+}
+
+/* Send accumulated worker relative motion through the virtual pointer's
+ * relative request so labwc emits relative-pointer events for games that use
+ * pointer-lock/raw-motion look.  The input-region hole and software cursor are
+ * kept at the clamped touch cursor position. */
+static void flush_touch_relative(struct inner_runtime *rt, double *rel_dx,
+                                 double *rel_dy, bool *dirty)
+{
+    if (!*dirty && *rel_dx == 0.0 && *rel_dy == 0.0) return;
+    /* Send relative motion while the old hole still gives pointer focus to
+     * the game: compositors emit relative-pointer events before updating
+     * focus, and those events are delivered to the currently focused client.
+     * In nested labwc we then move the hole under the new cursor position
+     * and re-anchor focus with an absolute request at the same coordinate.
+     * In native layer-shell (Sway), absolute motion also synthesizes a
+     * relative delta and breaks pointer locks; instead the hole follows the
+     * actual cursor position reported by overlay wl_pointer enter/motion
+     * probe events, while a locked cursor stays on the old hole. */
+    if (*rel_dx != 0.0 || *rel_dy != 0.0)
+        t2k_overlay_vpointer_motion_relative(&rt->overlay, *rel_dx, *rel_dy);
+    if (!rt->native_layer_shell) {
+        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+    }
+    *rel_dx = 0.0;
+    *rel_dy = 0.0;
+    *dirty = false;
 }
 
 static int run_inner(struct t2k_run_opts opts, bool inside_process)
@@ -332,6 +393,8 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
     rt->mouse_fd = -1;
     rt->defer_vpointer_on_touch = opts.defer_vpointer_on_touch;
     rt->sway_touch_passthrough = opts.sway_touch_passthrough;
+    rt->use_compositor_cursor = opts.use_compositor_cursor;
+    rt->native_layer_shell = opts.native_layer_shell;
     rt->vtouch.fd = -1;
     rt->worker.fd = -1;
     rt->worker.pid = -1;
@@ -416,8 +479,22 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         goto cleanup;
     }
     started_overlay = true;
-    if (opts.use_compositor_cursor)
+    if (opts.use_compositor_cursor || rt->cfg.touch_mode == T2K_TOUCHSCREEN)
         t2k_overlay_set_compositor_cursor(&rt->overlay, true);
+    if (rt->native_layer_shell)
+        t2k_overlay_set_touch_probe_mode(&rt->overlay, true);
+    if (t2k_overlay_has_virtual_pointer(&rt->overlay) &&
+        rt->cfg.touch_mode != T2K_TOUCHSCREEN) {
+        /* Start with the pointer over the underlying game (through the
+         * overlay hole) so the game owns the visible cursor image.  In
+         * touchscreen direct-touch mode there is no touchpad pointer, so do
+         * not seed a persistent center cursor / hole. */
+        rt->vcur_x = rt->overlay.width / 2.0;
+        rt->vcur_y = rt->overlay.height / 2.0;
+        rt->vcur_init = true;
+        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+    }
     if (rt->sway_touch_passthrough) {
         t2k_overlay_set_forward_touch(&rt->overlay, true);
         char verr[256] = "";
@@ -485,6 +562,12 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         }
         flush_pending_buttons(rt);
         uint64_t now = t2k_mono_ms();
+        if (rt->use_compositor_cursor && rt->vcur_init &&
+            rt->game_pid > 0 && now < rt->cursor_nudge_until_ms &&
+            now >= rt->next_cursor_nudge_ms) {
+            restore_compositor_cursor(rt);
+            rt->next_cursor_nudge_ms = now + 500;
+        }
         uint64_t next = t2k_input_tick(&rt->input, now);
         int timeout = 100;
         if (rt->npbtn > 0) {
@@ -520,6 +603,17 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
             snprintf(exit_reason, sizeof(exit_reason), "compositor disconnected");
             break;
         }
+        {
+            double px = 0, py = 0;
+            if (t2k_overlay_take_touch_probe_pos(&rt->overlay, &px, &py)) {
+                rt->vcur_x = px;
+                rt->vcur_y = py;
+                rt->vcur_init = true;
+                t2k_overlay_set_pointer_hole(&rt->overlay, true, px, py);
+                t2k_overlay_vpointer_motion_absolute(&rt->overlay, px, py);
+            }
+        }
+        t2k_overlay_poll_soft_cursor(&rt->overlay);
         flush_forward_pending(rt);
         if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
             snprintf(exit_reason, sizeof(exit_reason), "compositor disconnected");
@@ -529,6 +623,15 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         if (pr > 0 && npfds == 2 && (pfds[1].revents & POLLIN)) {
             struct input_event mevs[64];
             bool vcur_dirty = false;
+            double rel_dx = 0.0, rel_dy = 0.0;
+            {
+                double curx = 0, cury = 0;
+                if (t2k_overlay_get_pointer_pos(&rt->overlay, &curx, &cury)) {
+                    rt->vcur_x = curx;
+                    rt->vcur_y = cury;
+                    rt->vcur_init = true;
+                }
+            }
             for (;;) {
                 ssize_t mn = read(rt->mouse_fd, mevs, sizeof(mevs));
                 if (mn < 0 && errno == EINTR) continue;
@@ -542,30 +645,28 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                             rt->vcur_y = rt->overlay.height / 2.0;
                             rt->vcur_init = true;
                         }
-                        if (me->code == REL_X) rt->vcur_x += me->value;
-                        else rt->vcur_y += me->value;
+                        if (me->code == REL_X) {
+                            if (!rt->native_layer_shell) rt->vcur_x += me->value;
+                            rel_dx += me->value;
+                        } else {
+                            if (!rt->native_layer_shell) rt->vcur_y += me->value;
+                            rel_dy += me->value;
+                        }
                         if (rt->vcur_x < 0) rt->vcur_x = 0;
                         if (rt->vcur_y < 0) rt->vcur_y = 0;
                         if (rt->vcur_x > rt->overlay.width - 1) rt->vcur_x = rt->overlay.width - 1;
                         if (rt->vcur_y > rt->overlay.height - 1) rt->vcur_y = rt->overlay.height - 1;
                         vcur_dirty = true;
                     } else if (me->type == EV_SYN && me->code == SYN_REPORT) {
-                        if (vcur_dirty) {
-                            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-                            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
-                            vcur_dirty = false;
-                        }
+                        flush_touch_relative(rt, &rel_dx, &rel_dy, &vcur_dirty);
                     } else if (me->type == EV_REL && me->code == REL_WHEEL) {
                         if (!rt->vcur_init) {
                             rt->vcur_x = rt->overlay.width / 2.0;
                             rt->vcur_y = rt->overlay.height / 2.0;
                             rt->vcur_init = true;
                         }
-                        if (vcur_dirty) {
-                            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-                            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
-                            vcur_dirty = false;
-                        } else {
+                        flush_touch_relative(rt, &rel_dx, &rel_dy, &vcur_dirty);
+                        if (!rt->native_layer_shell) {
                             t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
                             t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
                         }
@@ -577,12 +678,17 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                             rt->vcur_y = rt->overlay.height / 2.0;
                             rt->vcur_init = true;
                         }
+                        flush_touch_relative(rt, &rel_dx, &rel_dy, &vcur_dirty);
                         /* Touch input hides labwc's cursor and clears pointer
                          * focus; re-warp into the hole before every button
-                         * event so the game regains pointer focus. */
-                        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-                        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
-                        vcur_dirty = false;
+                         * event so the game regains pointer focus.  Native
+                         * layer-shell keeps the hole on the real cursor (or
+                         * locked position), so never synthesize an absolute
+                         * delta there. */
+                        if (!rt->native_layer_shell) {
+                            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+                            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+                        }
                         if (rt->npbtn < 8) {
                             rt->pbtn[rt->npbtn].button = (uint32_t)me->code;
                             rt->pbtn[rt->npbtn].pressed = me->value != 0;
@@ -593,10 +699,7 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                 }
                 if ((size_t)mn < sizeof(mevs)) break;
             }
-            if (vcur_dirty) {
-                t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-                t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
-            }
+            flush_touch_relative(rt, &rel_dx, &rel_dy, &vcur_dirty);
         }
         if (rt->state.seq != last_seq) {
             t2k_overlay_redraw(&rt->overlay);
@@ -675,6 +778,8 @@ static void build_inner_argv(const struct t2k_run_opts *opts, const char *self,
         argv[n++] = (char *)"--touch-mode";
         argv[n++] = (char *)(opts->touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     }
+    if (opts->use_compositor_cursor)
+        argv[n++] = (char *)"--compositor-cursor";
     if (n < maxargs) argv[n] = NULL;
     *argc = n;
 }
@@ -766,6 +871,8 @@ static int run_nested_gamescope(const struct t2k_run_opts *opts,
         heap_inner[hn++] = strdup("--touch-mode");
         heap_inner[hn++] = strdup(opts->touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     }
+    if (opts->use_compositor_cursor)
+        heap_inner[hn++] = strdup("--compositor-cursor");
     heap_inner[hn] = NULL;
     char logpath[512];
     snprintf(logpath, sizeof(logpath), "%s/touch2key-session-gamescope-%d.log", runtime_dir(), (int)getpid());
@@ -956,14 +1063,157 @@ static int run_wlr_randr_mode(const char *display, const char *mode)
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
+static bool pid_is_ibus_daemon(long pid)
+{
+    if (pid <= 1) return false;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char buf[64] = "";
+    bool ok = fgets(buf, sizeof(buf), f) != NULL;
+    fclose(f);
+    if (!ok) return false;
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return strcmp(buf, "ibus-daemon") == 0;
+}
+
+static const char *find_ibus_wayland_bin(void)
+{
+    static const char *candidates[] = {
+        "/usr/libexec/ibus-wayland",
+        "/usr/lib/ibus/ibus-wayland",
+        "/usr/lib/ibus-wayland/ibus-wayland",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], X_OK) == 0) return candidates[i];
+    }
+    return NULL;
+}
+
+/* IBus stores its private bus address in ~/.config/ibus/bus/<machine>-unix-*.
+ * Find the file for the outer desktop session whose ibus-daemon is alive. */
+static bool resolve_ibus_address(char *out, size_t outlen, int *daemon_pid)
+{
+    out[0] = '\0';
+    if (daemon_pid) *daemon_pid = -1;
+    const char *env = getenv("IBUS_ADDRESS");
+    if (env && *env) {
+        snprintf(out, outlen, "%s", env);
+        return true;
+    }
+    const char *home = getenv("HOME");
+    if (!home || !*home) return false;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/.config/ibus/bus", home);
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *disp = getenv("DISPLAY");
+    char wlsuf[128] = "", dispsuf[128] = "";
+    if (wl && *wl) snprintf(wlsuf, sizeof(wlsuf), "-unix-%s", wl);
+    if (disp && *disp)
+        snprintf(dispsuf, sizeof(dispsuf), "-unix-%s", disp[0] == ':' ? disp + 1 : disp);
+    int best_score = -1;
+    time_t best_mtime = 0;
+    char best_addr[512] = "";
+    long best_pid = -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char path[768];
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char line[512], addr[512] = "";
+        long pid = -1;
+        while (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = '\0';
+            if (strncmp(line, "IBUS_ADDRESS=", 13) == 0)
+                snprintf(addr, sizeof(addr), "%s", line + 13);
+            else if (strncmp(line, "IBUS_DAEMON_PID=", 16) == 0)
+                pid = strtol(line + 16, NULL, 10);
+        }
+        fclose(f);
+        if (!addr[0]) continue;
+        if (pid > 0 && !pid_is_ibus_daemon(pid)) continue;
+        int score = 0;
+        size_t nl = strlen(de->d_name), sl;
+        if (wlsuf[0]) {
+            sl = strlen(wlsuf);
+            if (nl >= sl && strcmp(de->d_name + nl - sl, wlsuf) == 0) score += 100;
+        }
+        if (dispsuf[0]) {
+            sl = strlen(dispsuf);
+            if (nl >= sl && strcmp(de->d_name + nl - sl, dispsuf) == 0) score += 80;
+        }
+        if (pid > 0) score += 10;
+        struct stat st;
+        time_t mt = 0;
+        if (stat(path, &st) == 0) mt = st.st_mtime;
+        if (score > best_score || (score == best_score && mt > best_mtime)) {
+            best_score = score;
+            best_mtime = mt;
+            snprintf(best_addr, sizeof(best_addr), "%s", addr);
+            best_pid = pid;
+        }
+    }
+    closedir(d);
+    if (!best_addr[0]) return false;
+    snprintf(out, outlen, "%s", best_addr);
+    if (daemon_pid && best_pid > 0) *daemon_pid = (int)best_pid;
+    return true;
+}
+
+static pid_t spawn_ibus_wayland(const char *sockname, const char *xdisplay,
+                                const char *logpath, const char *ibus_addr,
+                                int ibus_daemon_pid)
+{
+    const char *bin = find_ibus_wayland_bin();
+    if (!bin) {
+        T2K_INFO("nested labwc: ibus-wayland not installed; native Wayland text-input IME bridge unavailable");
+        return -1;
+    }
+    if (!ibus_addr || !*ibus_addr) {
+        T2K_WARN("nested labwc: ibus-wayland present (%s) but no running IBus daemon address found", bin);
+        return -1;
+    }
+    pid_t p = fork();
+    if (p < 0) {
+        T2K_WARN("nested labwc: fork ibus-wayland failed: %s", strerror(errno));
+        return -1;
+    }
+    if (p == 0) {
+        t2k_child_setup();
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        setenv("WAYLAND_DISPLAY", sockname, 1);
+        setenv("IBUS_ADDRESS", ibus_addr, 1);
+        if (xdisplay && *xdisplay) setenv("DISPLAY", xdisplay, 1);
+        else unsetenv("DISPLAY");
+        int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (logfd >= 0) {
+            dup2(logfd, STDOUT_FILENO);
+            dup2(logfd, STDERR_FILENO);
+            close(logfd);
+        }
+        execl(bin, "ibus-wayland", (char *)NULL);
+        _exit(127);
+    }
+    T2K_INFO("nested labwc ibus-wayland started pid=%d ibus_daemon_pid=%d log=%s",
+             (int)p, ibus_daemon_pid, logpath);
+    return p;
+}
+
 static int run_nested_labwc(const struct t2k_run_opts *opts)
 {
     char *self = read_self_exe();
-    char confdir[512], rcpath[600], logpath[512], sockname[128] = "";
+    char confdir[512], rcpath[600], logpath[512], ibuslog[512], sockname[128] = "";
     snprintf(confdir, sizeof(confdir), "%s/touch2key-labwc-%d", runtime_dir(), (int)getpid());
     snprintf(rcpath, sizeof(rcpath), "%s/rc.xml", confdir);
     snprintf(logpath, sizeof(logpath), "%s/touch2key-session-labwc-%d.log", runtime_dir(), (int)getpid());
+    snprintf(ibuslog, sizeof(ibuslog), "%s/touch2key-session-ibus-%d.log", runtime_dir(), (int)getpid());
     unlink(logpath);
+    unlink(ibuslog);
     mkdir(confdir, 0700);
     FILE *rf = fopen(rcpath, "w");
     if (rf) {
@@ -1008,7 +1258,8 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
     if (slash) *slash = '\0';
     else snprintf(selfdir, sizeof(selfdir), ".");
     snprintf(shim_path, sizeof(shim_path), "%s/libtouch2key-wlscale.so", selfdir);
-    bool can_shim = (have_info && oi.has_viewporter && access(shim_path, R_OK) == 0);
+    bool have_shim = (access(shim_path, R_OK) == 0);
+    bool can_shim = (have_info && oi.has_viewporter && have_shim);
     if (opts->width > 0 && opts->height > 0) {
         if (can_shim) {
             tw = opts->width; th = opts->height;
@@ -1058,12 +1309,22 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
         setenv("WLR_RENDERER", "gles2", 1);
         setenv("WLR_LIBINPUT_NO_DEVICES", "1", 1);
         unsetenv("DISPLAY");
-        if (use_shim) {
+        if (have_shim) {
             const char *oldpre = getenv("LD_PRELOAD");
             char pre[4096];
             snprintf(pre, sizeof(pre), "%s%s%s", shim_path,
                      (oldpre && *oldpre) ? ":" : "", oldpre ? oldpre : "");
             setenv("LD_PRELOAD", pre, 1);
+            /* Hide wlroots' host cursor surface in touchpad mode: the inner
+             * overlay draws the single software cursor.  In touchscreen
+             * direct-touch mode the overlay has no cursor over app surfaces,
+             * so let the compositor own the cursor there. */
+            setenv("T2K_WLSCALE_HIDE_CURSOR",
+                   opts->touch_mode == T2K_TOUCHSCREEN ? "0" : "1", 1);
+        } else {
+            unsetenv("T2K_WLSCALE_HIDE_CURSOR");
+        }
+        if (use_shim) {
             char nbuf[32];
             snprintf(nbuf, sizeof(nbuf), "%d", ow);
             setenv("T2K_WLSCALE_OUTER_W", nbuf, 1);
@@ -1152,6 +1413,9 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
     char *iargv[20];
     int iargc = 0;
     build_inner_argv(opts, self, iargv, &iargc, 20);
+    char ibus_addr[512] = "";
+    int ibus_dpid = -1;
+    bool have_ibus_addr = resolve_ibus_address(ibus_addr, sizeof(ibus_addr), &ibus_dpid);
     pid_t inner = fork();
     if (inner < 0) {
         T2K_ERR("fork inner failed: %s", strerror(errno));
@@ -1167,6 +1431,8 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
         setenv("WAYLAND_DISPLAY", sockname, 1);
         if (xdisplay[0]) setenv("DISPLAY", xdisplay, 1);
         else unsetenv("DISPLAY");
+        if (have_ibus_addr)
+            setenv("IBUS_ADDRESS", ibus_addr, 1);
         if (use_shim) {
             char cscale[32];
             snprintf(cscale, sizeof(cscale), "%.6f", (double)tw / (double)ow);
@@ -1183,6 +1449,9 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
         execv(self, iargv);
         _exit(127);
     }
+    pid_t ibus_pid = spawn_ibus_wayland(sockname, xdisplay, ibuslog,
+                                         have_ibus_addr ? ibus_addr : NULL,
+                                         ibus_dpid);
     int st = 0;
     for (;;) {
         if (g_signal) {
@@ -1205,6 +1474,14 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
     }
     t2k_kill_descendants(inner, SIGTERM);
     terminate_child_tree(pid);
+    if (ibus_pid > 0) {
+        kill(ibus_pid, SIGTERM);
+        int bst = 0;
+        if (!t2k_wait_pid(ibus_pid, &bst, 1000)) {
+            kill(ibus_pid, SIGKILL);
+            t2k_wait_pid(ibus_pid, &bst, 500);
+        }
+    }
     if (xw_pid > 0) kill(xw_pid, SIGTERM);
     unlink(rcpath);
     rmdir(confdir);
@@ -1290,6 +1567,7 @@ int t2k_session_run(const struct t2k_run_opts *opts)
         t2k_sway_prepare(&sway, true);
         inner.defer_vpointer_on_touch = false;
         inner.use_compositor_cursor = true;
+        inner.native_layer_shell = true;
         inner.sway_touch_passthrough = (sway.is_sway && mode == T2K_TOUCHSCREEN);
         pid_t guard_pid = -1;
         int guard_w = -1;
@@ -1311,8 +1589,11 @@ int t2k_session_run(const struct t2k_run_opts *opts)
     }
     if (backend == T2K_BACKEND_NESTED_GAMESCOPE)
         return run_nested_gamescope(opts, &pr);
-    if (backend == T2K_BACKEND_NESTED_LABWC)
-        return run_nested_labwc(opts);
+    if (backend == T2K_BACKEND_NESTED_LABWC) {
+        struct t2k_run_opts nested = *opts;
+        nested.touch_mode = (int)mode;
+        return run_nested_labwc(&nested);
+    }
     return 4;
 }
 

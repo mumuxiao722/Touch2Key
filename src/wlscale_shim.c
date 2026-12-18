@@ -44,6 +44,7 @@ int (*real_add_listener)(struct wl_proxy *, void (**)(void), void *);
 static bool g_inited;
 static bool g_active;
 static bool g_is_labwc;
+static bool g_hide_cursor;
 static double g_sx = 1.0, g_sy = 1.0;
 static int g_outer_w, g_outer_h;
 
@@ -100,6 +101,11 @@ static void wlscale_init(void)
     const char *eiw = getenv("T2K_WLSCALE_INNER_W");
     const char *eih = getenv("T2K_WLSCALE_INNER_H");
     g_is_labwc = proc_name_is_labwc();
+    const char *ehide = getenv("T2K_WLSCALE_HIDE_CURSOR");
+    g_hide_cursor = g_is_labwc && ehide && strcmp(ehide, "0") != 0;
+    if (g_hide_cursor) {
+        fprintf(stderr, "[t2k-wlscale] hiding host cursor surface (overlay draws software cursor)\n");
+    }
     if (g_is_labwc && eow && eoh && eiw && eih) {
         int ow = atoi(eow), oh = atoi(eoh);
         int iw = atoi(eiw), ih = atoi(eih);
@@ -135,6 +141,7 @@ static void wlscale_init(void)
         unsetenv("T2K_WLSCALE_OUTER_H");
         unsetenv("T2K_WLSCALE_INNER_W");
         unsetenv("T2K_WLSCALE_INNER_H");
+        unsetenv("T2K_WLSCALE_HIDE_CURSOR");
     }
 }
 
@@ -216,6 +223,10 @@ static void ensure_viewport(void)
     }
 }
 
+/* The overlay draws the single software cursor inside the nested output.
+ * Suppress wlroots' host cursor with wl_pointer.set_cursor(NULL); a
+ * transparent cursor surface can flicker the outer compositor's cursor plane
+ * on GNOME. */
 struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
                                         const struct wl_interface *interface,
                                         uint32_t version, uint32_t flags, ...)
@@ -237,6 +248,17 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
                              opcode == WL_SURFACE_COMMIT &&
                              (struct wl_surface *)proxy == g_output_surface);
     if (is_output_commit) ensure_viewport();
+
+    /* The overlay draws the single software cursor inside the nested output.
+     * Suppress wlroots' host cursor surface (which the outer GNOME would
+     * otherwise show at a second, differently sized position, and would hide
+     * on touch input).  Setting surface=NULL hides the host cursor. */
+    if (g_is_labwc && g_hide_cursor &&
+        iface == &wl_pointer_interface && opcode == WL_POINTER_SET_CURSOR) {
+        args[1].o = NULL;
+        args[2].i = 0;
+        args[3].i = 0;
+    }
 
     struct wl_proxy *ret = real_marshal_array_flags(proxy, opcode, interface,
                                                     version, flags, args);
@@ -331,6 +353,17 @@ static void pointer_enter_w(void *d, struct wl_pointer *p, uint32_t serial,
                             wl_fixed_t sy)
 {
     struct pointer_wrap *w = d;
+    if (g_is_labwc && g_hide_cursor) {
+        union wl_argument args[4];
+        memset(args, 0, sizeof(args));
+        args[0].u = serial;
+        args[1].o = NULL;
+        args[2].i = 0;
+        args[3].i = 0;
+        real_marshal_array_flags((struct wl_proxy *)p, WL_POINTER_SET_CURSOR,
+                                 NULL, wl_proxy_get_version((struct wl_proxy *)p),
+                                 0, args);
+    }
     if (w->orig.enter)
         w->orig.enter(w->orig_data, p, serial, surface,
                       scale_fixed(sx, g_sx), scale_fixed(sy, g_sy));
@@ -439,7 +472,7 @@ int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void),
                           void *data)
 {
     init_real();
-    if (!g_active || !implementation)
+    if ((!g_active && !g_hide_cursor) || !implementation)
         return real_add_listener(proxy, implementation, data);
 
     const struct wl_interface *iface = wl_proxy_get_interface(proxy);

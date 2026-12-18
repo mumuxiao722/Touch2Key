@@ -21,6 +21,7 @@ static void usage(FILE *out)
         "  touch2key run --config FILE [--game \"CMD\"]\n"
         "                 [--backend auto|native_layer_shell|nested_gamescope|nested_labwc]\n"
         "                 [--resolution WxH] [--touch-mode touchpad|touchscreen]\n"
+        "                 [--compositor-cursor]\n"
         "  touch2key --version\n"
         "\n"
         "The layout is a versioned JSON file (v1) with orientation-specific layers and controls.\n"
@@ -79,6 +80,8 @@ int main(int argc, char **argv)
                 res = argv[++i];
             } else if (strcmp(argv[i], "--inside") == 0) {
                 opts.inside = true;
+            } else if (strcmp(argv[i], "--compositor-cursor") == 0) {
+                opts.use_compositor_cursor = true;
             } else if (strcmp(argv[i], "--touch-mode") == 0 && i + 1 < argc) {
                 const char *tm = argv[++i];
                 if (strcmp(tm, "touchpad") == 0) opts.touch_mode = T2K_TOUCHPAD;
