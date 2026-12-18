@@ -144,7 +144,7 @@ void t2k_probe_uinput(bool *available, char *err, size_t errlen)
 }
 
 struct reg_probe {
-    bool compositor, shm, layer_shell, output;
+    bool compositor, shm, layer_shell, output, virtual_pointer;
 };
 
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
@@ -156,6 +156,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
     else if (strcmp(iface, "wl_shm") == 0) p->shm = true;
     else if (strcmp(iface, "zwlr_layer_shell_v1") == 0) p->layer_shell = true;
     else if (strcmp(iface, "wl_output") == 0) p->output = true;
+    else if (strcmp(iface, "zwlr_virtual_pointer_manager_v1") == 0) p->virtual_pointer = true;
 }
 
 static void reg_global_remove(void *data, struct wl_registry *reg, uint32_t name)
@@ -169,10 +170,12 @@ static const struct wl_registry_listener reg_listener = {
 };
 
 void t2k_probe_layer_shell(const char *display_name, bool *available,
-                           bool *has_required, char *detail, size_t detail_len)
+                           bool *has_required, bool *virtual_pointer,
+                           char *detail, size_t detail_len)
 {
     *available = false;
     *has_required = false;
+    if (virtual_pointer) *virtual_pointer = false;
     if (detail && detail_len) detail[0] = '\0';
     struct wl_display *dpy = wl_display_connect(display_name);
     if (!dpy) {
@@ -192,9 +195,10 @@ void t2k_probe_layer_shell(const char *display_name, bool *available,
     }
     *available = rp.layer_shell;
     *has_required = rp.compositor && rp.shm && rp.layer_shell && rp.output;
+    if (virtual_pointer) *virtual_pointer = rp.virtual_pointer;
     if (detail) {
-        snprintf(detail, detail_len, "compositor=%d shm=%d output=%d layer_shell=%d",
-                 rp.compositor, rp.shm, rp.output, rp.layer_shell);
+        snprintf(detail, detail_len, "compositor=%d shm=%d output=%d layer_shell=%d virtual_pointer=%d",
+                 rp.compositor, rp.shm, rp.output, rp.layer_shell, rp.virtual_pointer);
     }
     wl_registry_destroy(reg);
     wl_display_disconnect(dpy);
@@ -202,6 +206,8 @@ void t2k_probe_layer_shell(const char *display_name, bool *available,
 
 struct output_query {
     int mode_w, mode_h;
+    int current_w, current_h;
+    int preferred_w, preferred_h;
     int scale;
     int transform;
     bool mode_seen;
@@ -223,7 +229,17 @@ static void oq_mode(void *data, struct wl_output *o, uint32_t flags,
 {
     (void)o; (void)refresh;
     struct output_query *q = data;
-    if ((flags & WL_OUTPUT_MODE_CURRENT) || !q->mode_seen) {
+    long long area = (long long)width * (long long)height;
+    long long best_area = (long long)q->mode_w * (long long)q->mode_h;
+    if (flags & WL_OUTPUT_MODE_CURRENT) {
+        q->current_w = width;
+        q->current_h = height;
+    }
+    if (flags & WL_OUTPUT_MODE_PREFERRED) {
+        q->preferred_w = width;
+        q->preferred_h = height;
+    }
+    if (!q->mode_seen || area > best_area) {
         q->mode_w = width;
         q->mode_h = height;
         q->mode_seen = true;
@@ -366,6 +382,10 @@ int t2k_query_output_info(const char *display_name, struct t2k_output_info *out)
         if (wl_display_roundtrip(dpy) < 0) break;
         if (q.mode_seen && (!xo || (q.xdg_logical_w > 0 && q.xdg_logical_h > 0)))
             break;
+    }
+    if (q.preferred_w > 0 && q.preferred_h > 0) {
+        q.mode_w = q.preferred_w;
+        q.mode_h = q.preferred_h;
     }
     bool ok = (q.mode_w > 0 && q.mode_h > 0);
     if (ok) {
@@ -523,14 +543,28 @@ void t2k_probe_all(struct t2k_probe_result *r, const char *touchscreen_override)
     t2k_probe_uinput(&r->uinput_available, r->uinput_error, sizeof(r->uinput_error));
     const char *disp = getenv("WAYLAND_DISPLAY");
     t2k_probe_layer_shell(disp, &r->layer_shell_available, &r->layer_shell_has_required,
+                          &r->virtual_pointer_available,
                           r->layer_shell_detail, sizeof(r->layer_shell_detail));
     t2k_detect_gamescope(&r->gamescope_installed, &r->gamescope_meets_min,
                          r->gamescope_version, sizeof(r->gamescope_version));
     t2k_detect_labwc(&r->labwc_installed, r->labwc_version, sizeof(r->labwc_version));
-    if (t2k_query_output_size(disp, &r->outer_w, &r->outer_h) < 0) {
+    struct t2k_output_info oi;
+    if (t2k_query_output_info(disp, &oi) == 0) {
+        r->outer_w = oi.logical_w;
+        r->outer_h = oi.logical_h;
+        r->outer_mode_w = oi.mode_w;
+        r->outer_mode_h = oi.mode_h;
+        r->outer_scale = oi.scale > 0 ? oi.scale : 1;
+    } else if (t2k_query_output_size(disp, &r->outer_w, &r->outer_h) < 0) {
         r->outer_w = 0;
         r->outer_h = 0;
     }
+}
+
+static bool native_ready(const struct t2k_probe_result *r)
+{
+    return r->layer_shell_available && r->layer_shell_has_required &&
+           r->virtual_pointer_available;
 }
 
 enum t2k_backend t2k_select_backend(enum t2k_backend requested,
@@ -539,12 +573,14 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
 {
     if (reason && reason_len) reason[0] = '\0';
     if (requested == T2K_BACKEND_AUTO) {
-        if (r->layer_shell_available && r->layer_shell_has_required) return T2K_BACKEND_NATIVE;
+        if (native_ready(r)) return T2K_BACKEND_NATIVE;
         if (r->labwc_installed) return T2K_BACKEND_NESTED_LABWC;
         if (r->gamescope_installed && r->gamescope_meets_min) return T2K_BACKEND_NESTED_GAMESCOPE;
         if (reason) {
             if (!r->layer_shell_available)
                 snprintf(reason, reason_len, "current compositor lacks zwlr_layer_shell_v1; install labwc or gamescope >= 3.17.0 for a nested session");
+            else if (!r->virtual_pointer_available)
+                snprintf(reason, reason_len, "current compositor lacks zwlr_virtual_pointer_manager_v1 (required for touchpad pointer injection); install labwc for a nested session");
             else if (!r->gamescope_meets_min)
                 snprintf(reason, reason_len, "gamescope version '%s' < 3.17.0 and labwc unavailable",
                          r->gamescope_version[0] ? r->gamescope_version : "not found");
@@ -554,8 +590,13 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
         return T2K_BACKEND_UNAVAILABLE;
     }
     if (requested == T2K_BACKEND_NATIVE) {
-        if (r->layer_shell_available && r->layer_shell_has_required) return T2K_BACKEND_NATIVE;
-        if (reason) snprintf(reason, reason_len, "native layer-shell unavailable: %s", r->layer_shell_detail);
+        if (native_ready(r)) return T2K_BACKEND_NATIVE;
+        if (reason) {
+            if (!r->layer_shell_available || !r->layer_shell_has_required)
+                snprintf(reason, reason_len, "native layer-shell unavailable: %s", r->layer_shell_detail);
+            else
+                snprintf(reason, reason_len, "native layer-shell unavailable: compositor lacks zwlr_virtual_pointer_manager_v1 (required for touchpad pointer injection); use nested_labwc");
+        }
         return T2K_BACKEND_UNAVAILABLE;
     }
     if (requested == T2K_BACKEND_NESTED_GAMESCOPE) {

@@ -26,14 +26,15 @@ struct t2k_overlay {
     void *compositor;
     void *subcompositor;
     void *shm;
+    void *viewporter;
+    void *viewport;
     void *layer_shell;
     void *surface;
     void *layer_surface;
-    void *seat;
-    void *touch;
+    void *seat_ctx[8];
+    int n_seat_ctx;
     void *vpointer_manager;
     void *vpointer;
-    void *pointer;
     void *soft_sub;
     void *soft_surface;
     void *soft_buffer;
@@ -44,10 +45,15 @@ struct t2k_overlay {
     bool soft_cursor_mapped;
     bool pointer_on_overlay;
     bool pointer_hole_active;
+    bool compositor_cursor;
+    bool forward_touch;
+    struct { bool active; double x, y; } passthrough_holes[16];
+    int active_touch_count;
     double pointer_hole_x, pointer_hole_y;
     void *bufs[8];
     int cur_buf;
-    int width, height;
+    int width, height;          /* native-pixel layout/render canvas */
+    int surface_w, surface_h;   /* compositor logical surface size */
     bool configured;
     bool closed;
     bool failed;
@@ -72,7 +78,12 @@ bool t2k_overlay_has_pending(const struct t2k_overlay *ov);
 /* Pure-Wayland pointer injection (zwlr_virtual_pointer_v1) into inner compositor. */
 bool t2k_overlay_has_virtual_pointer(const struct t2k_overlay *ov);
 bool t2k_overlay_pointer_on_overlay(const struct t2k_overlay *ov);
+bool t2k_overlay_touch_active(const struct t2k_overlay *ov);
 void t2k_overlay_set_pointer_hole(struct t2k_overlay *ov, bool active, double x, double y);
+void t2k_overlay_set_compositor_cursor(struct t2k_overlay *ov, bool use);
+void t2k_overlay_set_forward_touch(struct t2k_overlay *ov, bool enable);
+void t2k_overlay_set_passthrough_hole(struct t2k_overlay *ov, int slot, bool active, double x, double y);
+void t2k_overlay_sync(struct t2k_overlay *ov);
 void t2k_overlay_vpointer_motion_absolute(struct t2k_overlay *ov, double x, double y);
 void t2k_overlay_vpointer_button(struct t2k_overlay *ov, uint32_t button, bool pressed);
 void t2k_overlay_vpointer_axis(struct t2k_overlay *ov, uint32_t axis, double value);

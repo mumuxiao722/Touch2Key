@@ -23,10 +23,14 @@ XDGO_XML := protocols/xdg-output-unstable-v1.xml
 XDGO_H := $(BUILD)/xdg-output-unstable-v1-client-protocol.h
 XDGO_C := $(BUILD)/xdg-output-unstable-v1-protocol.c
 XDGO_OBJ := $(BUILD)/xdg-output-unstable-v1-protocol.o
+VPORT_XML := protocols/viewporter.xml
+VPORT_H := $(BUILD)/viewporter-client-protocol.h
+VPORT_C := $(BUILD)/viewporter-protocol.c
+VPORT_OBJ := $(BUILD)/viewporter-protocol.o
 
 LIB_SRCS := src/util.c src/json.c src/semantics.c src/config.c src/state.c \
             src/worker.c src/output.c src/input.c src/render.c src/probe.c \
-            src/overlay.c src/session.c
+            src/overlay.c src/session.c src/sway.c src/vtouch.c
 LIB_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(LIB_SRCS))
 MAIN_OBJ := $(BUILD)/main.o
 TARGET := $(BUILD)/touch2key
@@ -78,11 +82,20 @@ $(XDGO_C): $(XDGO_XML) | $(BUILD)
 $(XDGO_OBJ): $(XDGO_C) $(XDGO_H) | $(BUILD)
 	$(CC) $(CFLAGS) -c $(XDGO_C) -o $@
 
+$(VPORT_H): $(VPORT_XML) | $(BUILD)
+	wayland-scanner client-header $< $@
+
+$(VPORT_C): $(VPORT_XML) | $(BUILD)
+	wayland-scanner private-code $< $@
+
+$(VPORT_OBJ): $(VPORT_C) $(VPORT_H) | $(BUILD)
+	$(CC) $(CFLAGS) -c $(VPORT_C) -o $@
+
 HDRS := $(wildcard include/*.h)
-$(BUILD)/%.o: src/%.c $(HDRS) $(PROTO_H) $(VP_H) $(XDGO_H) | $(BUILD)
+$(BUILD)/%.o: src/%.c $(HDRS) $(PROTO_H) $(VP_H) $(XDGO_H) $(VPORT_H) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(TARGET): $(LIB_OBJS) $(MAIN_OBJ) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) | $(BUILD)
+$(TARGET): $(LIB_OBJS) $(MAIN_OBJ) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) $(VPORT_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 $(WORKER): src/te_worker.c include/te_ipc.h | $(BUILD)
@@ -92,8 +105,8 @@ $(WLSCALE): src/wlscale_shim.c $(XDG_H) | $(BUILD)
 	$(CC) -O2 -g -std=c11 -Wall -Wextra -fPIC -shared -Iinclude -I$(BUILD) \
 		src/wlscale_shim.c -o $@ $(shell pkg-config --libs wayland-client) -ldl
 
-$(TEST_BIN): $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) | $(BUILD)
-	$(CC) $(CFLAGS) $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) -o $@ $(LDFLAGS)
+$(TEST_BIN): $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) $(VPORT_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) $(VPORT_OBJ) -o $@ $(LDFLAGS)
 
 $(INJECT_BIN): tests/touch_inject.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@

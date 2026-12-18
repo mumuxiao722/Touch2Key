@@ -7,7 +7,9 @@
 #include "overlay.h"
 #include "probe.h"
 #include "state.h"
+#include "sway.h"
 #include "util.h"
+#include "vtouch.h"
 #include "worker.h"
 #include <dirent.h>
 #include <errno.h>
@@ -100,6 +102,19 @@ struct inner_runtime {
     bool vcur_init;
     struct { uint32_t button; bool pressed; uint64_t deadline_ms; } pbtn[8];
     int npbtn;
+    bool defer_vpointer_on_touch;
+    bool sway_touch_passthrough;
+    struct t2k_vtouch vtouch;
+    bool vtouch_opened;
+    struct {
+        bool active;
+        int wl_id;
+        bool sent_down;
+        bool pending_up;
+        double down_x, down_y;
+        double x, y;
+    } fwd[T2K_VTOUCH_MAX_SLOTS];
+    bool fwd_need_sync;
     pid_t game_pid;
     atomic_int exit_requested;
     char exit_reason[128];
@@ -117,27 +132,120 @@ static void ov_touch_flush(struct inner_runtime *rt)
     t2k_input_touch_frame(&rt->input, t2k_mono_ms());
 }
 
+static int fwd_find(struct inner_runtime *rt, int id)
+{
+    for (int i = 0; i < T2K_VTOUCH_MAX_SLOTS; i++)
+        if (rt->fwd[i].active && rt->fwd[i].wl_id == id) return i;
+    return -1;
+}
+
+static void flush_forward_pending(struct inner_runtime *rt)
+{
+    if (!rt->sway_touch_passthrough) return;
+    while (rt->fwd_need_sync) {
+        bool pending[T2K_VTOUCH_MAX_SLOTS];
+        memset(pending, 0, sizeof(pending));
+        bool any = false;
+        for (int i = 0; i < T2K_VTOUCH_MAX_SLOTS; i++) {
+            if (rt->fwd[i].active && !rt->fwd[i].sent_down) {
+                pending[i] = true;
+                any = true;
+            }
+        }
+        rt->fwd_need_sync = false;
+        if (!any) break;
+        t2k_overlay_sync(&rt->overlay);
+        double w = rt->overlay.width > 0 ? (double)rt->overlay.width : 1.0;
+        double h = rt->overlay.height > 0 ? (double)rt->overlay.height : 1.0;
+        for (int i = 0; i < T2K_VTOUCH_MAX_SLOTS; i++) {
+            if (!pending[i] || !rt->fwd[i].active) continue;
+            if (!rt->fwd[i].sent_down) {
+                t2k_vtouch_down(&rt->vtouch, i, rt->fwd[i].down_x / w, rt->fwd[i].down_y / h);
+                rt->fwd[i].sent_down = true;
+            }
+            if (rt->fwd[i].x != rt->fwd[i].down_x || rt->fwd[i].y != rt->fwd[i].down_y)
+                t2k_vtouch_move(&rt->vtouch, i, rt->fwd[i].x / w, rt->fwd[i].y / h);
+            if (rt->fwd[i].pending_up) {
+                t2k_vtouch_up(&rt->vtouch, i);
+                t2k_overlay_set_passthrough_hole(&rt->overlay, i, false, 0, 0);
+                rt->fwd[i].active = false;
+            }
+        }
+    }
+}
+
 static void ov_touch_down(void *ud, int id, double x, double y)
 {
     struct inner_runtime *rt = ud;
+    if (rt->sway_touch_passthrough &&
+        !t2k_input_point_hits_control(&rt->input, x, y)) {
+        for (int i = 0; i < T2K_VTOUCH_MAX_SLOTS; i++) {
+            if (rt->fwd[i].active) continue;
+            rt->fwd[i].active = true;
+            rt->fwd[i].wl_id = id;
+            rt->fwd[i].sent_down = false;
+            rt->fwd[i].pending_up = false;
+            rt->fwd[i].down_x = rt->fwd[i].x = x;
+            rt->fwd[i].down_y = rt->fwd[i].y = y;
+            t2k_overlay_set_passthrough_hole(&rt->overlay, i, true, x, y);
+            rt->fwd_need_sync = true;
+            return;
+        }
+        return;
+    }
     t2k_input_touch_down(&rt->input, id, x, y);
     ov_touch_flush(rt);
 }
 static void ov_touch_move(void *ud, int id, double x, double y)
 {
     struct inner_runtime *rt = ud;
+    if (rt->sway_touch_passthrough) {
+        int fi = fwd_find(rt, id);
+        if (fi >= 0) {
+            rt->fwd[fi].x = x;
+            rt->fwd[fi].y = y;
+            if (rt->fwd[fi].sent_down && !rt->fwd[fi].pending_up) {
+                double w = rt->overlay.width > 0 ? (double)rt->overlay.width : 1.0;
+                double h = rt->overlay.height > 0 ? (double)rt->overlay.height : 1.0;
+                t2k_vtouch_move(&rt->vtouch, fi, x / w, y / h);
+            }
+            return;
+        }
+    }
     t2k_input_touch_move(&rt->input, id, x, y);
     ov_touch_flush(rt);
 }
 static void ov_touch_up(void *ud, int id)
 {
     struct inner_runtime *rt = ud;
+    if (rt->sway_touch_passthrough) {
+        int fi = fwd_find(rt, id);
+        if (fi >= 0) {
+            if (rt->fwd[fi].sent_down) {
+                t2k_vtouch_up(&rt->vtouch, fi);
+                t2k_overlay_set_passthrough_hole(&rt->overlay, fi, false, 0, 0);
+                rt->fwd[fi].active = false;
+            } else {
+                rt->fwd[fi].pending_up = true;
+            }
+            return;
+        }
+    }
     t2k_input_touch_up(&rt->input, id);
     ov_touch_flush(rt);
 }
 static void ov_touch_cancel(void *ud)
 {
     struct inner_runtime *rt = ud;
+    if (rt->sway_touch_passthrough) {
+        for (int i = 0; i < T2K_VTOUCH_MAX_SLOTS; i++) {
+            if (!rt->fwd[i].active) continue;
+            if (rt->fwd[i].sent_down) t2k_vtouch_up(&rt->vtouch, i);
+            t2k_overlay_set_passthrough_hole(&rt->overlay, i, false, 0, 0);
+            rt->fwd[i].active = false;
+        }
+        rt->fwd_need_sync = false;
+    }
     t2k_input_touch_cancel(&rt->input);
     ov_touch_flush(rt);
 }
@@ -193,6 +301,15 @@ static void stop_game(struct inner_runtime *rt)
 static void flush_pending_buttons(struct inner_runtime *rt)
 {
     if (rt->npbtn <= 0) return;
+    if (rt->defer_vpointer_on_touch) {
+        if (t2k_overlay_touch_active(&rt->overlay)) return;
+        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+        for (int i = 0; i < rt->npbtn; i++)
+            t2k_overlay_vpointer_button(&rt->overlay, rt->pbtn[i].button, rt->pbtn[i].pressed);
+        rt->npbtn = 0;
+        return;
+    }
     uint64_t now = t2k_mono_ms();
     bool on_overlay = t2k_overlay_pointer_on_overlay(&rt->overlay);
     bool expired = now >= rt->pbtn[0].deadline_ms;
@@ -213,6 +330,9 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
     if (!rt) return 1;
     rt->game_pid = -1;
     rt->mouse_fd = -1;
+    rt->defer_vpointer_on_touch = opts.defer_vpointer_on_touch;
+    rt->sway_touch_passthrough = opts.sway_touch_passthrough;
+    rt->vtouch.fd = -1;
     rt->worker.fd = -1;
     rt->worker.pid = -1;
     rt->outputs.kbd_fd = -1;
@@ -296,6 +416,23 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         goto cleanup;
     }
     started_overlay = true;
+    if (opts.use_compositor_cursor)
+        t2k_overlay_set_compositor_cursor(&rt->overlay, true);
+    if (rt->sway_touch_passthrough) {
+        t2k_overlay_set_forward_touch(&rt->overlay, true);
+        char verr[256] = "";
+        if (t2k_vtouch_open(&rt->vtouch, verr, sizeof(verr)) < 0) {
+            T2K_ERR("sway touch passthrough: virtual touchscreen failed: %s", verr);
+            snprintf(exit_reason, sizeof(exit_reason), "vtouch failed");
+            goto cleanup;
+        }
+        rt->vtouch_opened = true;
+        char vnode[64] = "";
+        int vi = wait_event_node(T2K_VTOUCH_NAME, vnode, sizeof(vnode), 1500);
+        usleep(200000);
+        T2K_INFO("sway touch passthrough: virtual touchscreen node=%s",
+                 vi >= 0 ? vnode : "(not found)");
+    }
     if (!t2k_overlay_has_virtual_pointer(&rt->overlay))
         T2K_WARN("compositor has no wlr virtual pointer; touchpad/pointer injection into game disabled");
     /* keep worker coordinate bounds in sync (rotation=0; mainly diagnostics) */
@@ -383,6 +520,7 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
             snprintf(exit_reason, sizeof(exit_reason), "compositor disconnected");
             break;
         }
+        flush_forward_pending(rt);
         if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
             snprintf(exit_reason, sizeof(exit_reason), "compositor disconnected");
             break;
@@ -482,6 +620,10 @@ cleanup:
         rt->mouse_fd = -1;
     }
     if (started_overlay) t2k_overlay_destroy(&rt->overlay);
+    if (rt->vtouch_opened) {
+        t2k_vtouch_close(&rt->vtouch);
+        rt->vtouch_opened = false;
+    }
     if (opened_outputs) {
         t2k_outputs_release_all(&rt->outputs);
         t2k_outputs_close(&rt->outputs);
@@ -490,7 +632,8 @@ cleanup:
     t2k_state_destroy(&rt->state);
     t2k_config_free(&rt->cfg);
     bool clean = (rt->game_pid <= 0) && !t2k_pid_alive(rt->worker.pid) &&
-                 rt->outputs.kbd_fd < 0 && rt->outputs.pad_fd < 0 && !rt->overlay.started;
+                 rt->outputs.kbd_fd < 0 && rt->outputs.pad_fd < 0 && !rt->overlay.started &&
+                 rt->vtouch.fd < 0;
     T2K_INFO("cleanup complete clean=%d reason=%s", clean ? 1 : 0, exit_reason);
     if (clean) {
         printf("SESSION_CLEANUP_OK reason=\"%s\"\n", exit_reason);
@@ -1076,6 +1219,40 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
     return 1;
 }
 
+static pid_t spawn_sway_guard(const char *sock_path, int *write_fd)
+{
+    int p[2];
+    if (pipe(p) < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(p[1]);
+        prctl(PR_SET_NAME, "t2k-sway-guard", 0, 0, 0);
+        for (int fd = 3; fd < 256; fd++)
+            if (fd != p[0]) close(fd);
+        char ch = 0;
+        ssize_t n;
+        do {
+            n = read(p[0], &ch, 1);
+        } while (n < 0 && errno == EINTR);
+        close(p[0]);
+        if (n <= 0 || ch != 'C') {
+            if (t2k_sway_restore_socket(sock_path))
+                T2K_INFO("sway: guard restored seat config");
+            else
+                T2K_WARN("sway: guard failed to restore seat config");
+        }
+        _exit(0);
+    }
+    close(p[0]);
+    *write_fd = p[1];
+    return pid;
+}
+
 int t2k_session_run(const struct t2k_run_opts *opts)
 {
     if (opts->inside) return run_inner(*opts, false);
@@ -1103,9 +1280,34 @@ int t2k_session_run(const struct t2k_run_opts *opts)
     printf("BACKEND=%s\n", t2k_backend_name(backend));
     fflush(stdout);
     if (backend == T2K_BACKEND_NATIVE) {
+        if (opts->width > 0 || opts->height > 0)
+            T2K_WARN("native layer-shell: --resolution belongs to the compositor/game; overlay uses native pixel canvas %dx%d",
+                     pr.outer_mode_w, pr.outer_mode_h);
         struct t2k_run_opts inner = *opts;
         inner.inside = true;
-        return run_inner(inner, false);
+        struct t2k_sway_state sway;
+        t2k_sway_init(&sway);
+        t2k_sway_prepare(&sway, true);
+        inner.defer_vpointer_on_touch = false;
+        inner.use_compositor_cursor = true;
+        inner.sway_touch_passthrough = (sway.is_sway && mode == T2K_TOUCHSCREEN);
+        pid_t guard_pid = -1;
+        int guard_w = -1;
+        if (sway.modified)
+            guard_pid = spawn_sway_guard(sway.sock_path, &guard_w);
+        int rc = run_inner(inner, false);
+        bool cleaned = t2k_sway_cleanup(&sway);
+        if (guard_pid > 0) {
+            if (cleaned && guard_w >= 0) {
+                char c = 'C';
+                ssize_t wr = write(guard_w, &c, 1);
+                (void)wr;
+            }
+            if (guard_w >= 0) close(guard_w);
+            int gst = 0;
+            waitpid(guard_pid, &gst, 0);
+        }
+        return rc;
     }
     if (backend == T2K_BACKEND_NESTED_GAMESCOPE)
         return run_nested_gamescope(opts, &pr);
@@ -1134,12 +1336,15 @@ int t2k_cmd_probe(const char *test_touchscreen)
     printf("layer_shell.available=%d\n", pr.layer_shell_available ? 1 : 0);
     printf("layer_shell.required_globals=%d\n", pr.layer_shell_has_required ? 1 : 0);
     printf("layer_shell.detail=%s\n", pr.layer_shell_detail);
+    printf("virtual_pointer.available=%d\n", pr.virtual_pointer_available ? 1 : 0);
     printf("gamescope.installed=%d\n", pr.gamescope_installed ? 1 : 0);
     printf("gamescope.version=%s\n", pr.gamescope_version);
     printf("gamescope.meets_min_3_17=%d\n", pr.gamescope_meets_min ? 1 : 0);
     printf("labwc.installed=%d\n", pr.labwc_installed ? 1 : 0);
     printf("labwc.version=%s\n", pr.labwc_version);
     printf("output.logical=%dx%d\n", pr.outer_w, pr.outer_h);
+    printf("output.native=%dx%d\n", pr.outer_mode_w, pr.outer_mode_h);
+    printf("output.scale=%d\n", pr.outer_scale > 0 ? pr.outer_scale : 1);
     printf("backend.auto=%s\n", t2k_backend_name(sel));
     if (reason[0]) printf("backend.reason=%s\n", reason);
     /* The overlay uses Wayland wl_touch inside the overlay surface (no evdev grab), so

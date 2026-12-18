@@ -6,6 +6,7 @@
 #include "input.h"
 #include "json.h"
 #include "output.h"
+#include "probe.h"
 #include "render.h"
 #include "semantics.h"
 #include "state.h"
@@ -824,6 +825,53 @@ static void test_default_layout_render_sizes(void)
     t2k_config_free(&cfg);
 }
 
+static void test_backend_selection(void)
+{
+    char reason[256] = "";
+    struct t2k_probe_result pr;
+    memset(&pr, 0, sizeof(pr));
+
+    /* Hyprland/Sway-like native capabilities: layer-shell + wlr virtual pointer. */
+    pr.layer_shell_available = true;
+    pr.layer_shell_has_required = true;
+    pr.virtual_pointer_available = true;
+    pr.labwc_installed = true;
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
+          "auto selects native when layer-shell and virtual pointer are available");
+    CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
+          "explicit native accepted with virtual pointer");
+
+    /* KWin-like: layer-shell exists but no zwlr_virtual_pointer_manager_v1. */
+    pr.virtual_pointer_available = false;
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_LABWC,
+          "auto falls back to nested_labwc without virtual pointer");
+    CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
+          "explicit native rejected without virtual pointer");
+    CHECK(strstr(reason, "zwlr_virtual_pointer_manager_v1") != NULL,
+          "native rejection mentions missing virtual pointer: %s", reason);
+
+    /* Same KWin-like case without labwc: explicit nested_gamescope still available. */
+    pr.labwc_installed = false;
+    pr.gamescope_installed = true;
+    pr.gamescope_meets_min = true;
+    strcpy(pr.gamescope_version, "3.17.2");
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_GAMESCOPE,
+          "auto falls back to nested_gamescope when labwc missing");
+
+    /* No fallback installed: unavailable with virtual pointer reason. */
+    pr.gamescope_installed = false;
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
+          "auto unavailable without usable fallback");
+    CHECK(strstr(reason, "zwlr_virtual_pointer_manager_v1") != NULL,
+          "auto failure reason mentions missing virtual pointer: %s", reason);
+
+    /* GNOME-like: no layer-shell, labwc available. */
+    memset(&pr, 0, sizeof(pr));
+    pr.labwc_installed = true;
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_LABWC,
+          "auto selects nested_labwc without layer-shell");
+}
+
 int main(void)
 {
     test_json_parser();
@@ -838,6 +886,7 @@ int main(void)
     test_output_trigger_hat_and_release_all();
     test_renderer();
     test_default_layout_render_sizes();
+    test_backend_selection();
     if (g_failures) {
         fprintf(stderr, "RESULT: FAIL (%d/%d checks failed)\n", g_failures, g_checks);
         return 1;

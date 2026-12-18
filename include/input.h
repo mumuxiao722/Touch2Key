@@ -75,6 +75,7 @@ void t2k_input_touch_move(struct t2k_input *in, int id, double x, double y);
 void t2k_input_touch_up(struct t2k_input *in, int id);
 void t2k_input_touch_cancel(struct t2k_input *in);
 void t2k_input_touch_frame(struct t2k_input *in, uint64_t now_ms);
+bool t2k_input_point_hits_control(struct t2k_input *in, double x, double y);
 
 /* Advance combo timers and resize detection; returns next due time (ms, 0=none). */
 uint64_t t2k_input_tick(struct t2k_input *in, uint64_t now_ms);

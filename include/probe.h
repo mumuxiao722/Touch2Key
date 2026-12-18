@@ -32,6 +32,7 @@ struct t2k_probe_result {
     char uinput_error[256];
     bool layer_shell_available;
     bool layer_shell_has_required;
+    bool virtual_pointer_available;
     char layer_shell_detail[256];
     bool gamescope_installed;
     bool gamescope_meets_min;
@@ -39,6 +40,8 @@ struct t2k_probe_result {
     bool labwc_installed;
     char labwc_version[64];
     int outer_w, outer_h;
+    int outer_mode_w, outer_mode_h;
+    int outer_scale;
 };
 
 /* Outer compositor output information.
@@ -58,7 +61,8 @@ struct t2k_output_info {
 int t2k_probe_touchscreen(struct t2k_touchscreen_info *info, const char *override_devnode);
 void t2k_probe_uinput(bool *available, char *err, size_t errlen);
 void t2k_probe_layer_shell(const char *display_name, bool *available,
-                           bool *has_required, char *detail, size_t detail_len);
+                           bool *has_required, bool *virtual_pointer,
+                           char *detail, size_t detail_len);
 int t2k_query_output_info(const char *display_name, struct t2k_output_info *out);
 int t2k_query_output_size(const char *display_name, int *w, int *h);
 void t2k_detect_gamescope(bool *installed, bool *meets_min, char *version, size_t vlen);

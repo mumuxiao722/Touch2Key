@@ -204,6 +204,22 @@ static bool hit_test_locked(struct t2k_input *in, int oi, double fx, double fy,
     return false;
 }
 
+bool t2k_input_point_hits_control(struct t2k_input *in, double x, double y)
+{
+    if (!in || !in->state || !in->cfg) return false;
+    bool hit = false;
+    pthread_mutex_lock(&in->state->lock);
+    int oi = in->state->orient_idx;
+    if (oi >= 0 && oi < in->cfg->n_orientations &&
+        in->state->screen_w > 0 && in->state->screen_h > 0) {
+        int li = -1, local = -1, rt = -1;
+        const struct t2k_control *c = NULL;
+        hit = hit_test_locked(in, oi, x, y, &li, &local, &rt, &c);
+    }
+    pthread_mutex_unlock(&in->state->lock);
+    return hit;
+}
+
 static void process_joystick(struct t2k_input *in, struct t2k_finger *f,
                              double fx, double fy, int w, int h, bool initial)
 {
