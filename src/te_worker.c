@@ -162,8 +162,7 @@ static int active_mt_slot = 0;
 static int check_for_click = 0;
 static int check_for_tap_drag = 0;
 static int init_prev_x = 0, init_prev_y = 0;
-static int init_prev_wheel_x = 0, init_prev_wheel_y = 0;
-static int prev_x = 0, prev_y = 0, prev_wheel_x = 0, prev_wheel_y = 0;
+static int prev_x = 0, prev_y = 0;
 static struct timeval time_active, time_release, two_finger_time_active;
 
 static void te_process_event(struct input_event touchscreen_event)
@@ -226,8 +225,6 @@ static void te_process_event(struct input_event touchscreen_event)
         if (fingers == 2) {
             two_finger_time_active.tv_sec = touchscreen_event.input_event_sec;
             two_finger_time_active.tv_usec = touchscreen_event.input_event_usec;
-            init_prev_wheel_x = 1;
-            init_prev_wheel_y = 1;
         }
     }
 
@@ -242,6 +239,7 @@ static void te_process_event(struct input_event touchscreen_event)
                 emit(virtual_mouse_fd, EV_KEY, BTN_RIGHT, 1);
                 emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
                 emit(virtual_mouse_fd, EV_KEY, BTN_RIGHT, 0);
+                emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
             }
             init_prev_x = 1;
             init_prev_y = 1;
@@ -276,17 +274,6 @@ static void te_process_event(struct input_event touchscreen_event)
                     }
                     prev_x = touchscreen_event.value;
                     init_prev_x = 0;
-                } else if (fingers == 2) {
-                    if (init_prev_wheel_x) {
-                        prev_wheel_x = touchscreen_event.value;
-                        init_prev_wheel_x = 0;
-                    } else if (rotation == 90 || rotation == 270) {
-                        int accumulator_wheel_x = touchscreen_event.value;
-                        if (abs(accumulator_wheel_x - prev_wheel_x) > 15) {
-                            emit(virtual_mouse_fd, EV_REL, REL_WHEEL, (accumulator_wheel_x - prev_wheel_x) / 10);
-                            prev_wheel_x = accumulator_wheel_x;
-                        }
-                    }
                 }
             }
         }
@@ -312,17 +299,6 @@ static void te_process_event(struct input_event touchscreen_event)
                     }
                     prev_y = touchscreen_event.value;
                     init_prev_y = 0;
-                } else if (fingers == 2) {
-                    if (init_prev_wheel_y) {
-                        prev_wheel_y = touchscreen_event.value;
-                        init_prev_wheel_y = 0;
-                    } else if (rotation == 0 || rotation == 180) {
-                        int accumulator_wheel_y = touchscreen_event.value;
-                        if (abs(accumulator_wheel_y - prev_wheel_y) > 15) {
-                            emit(virtual_mouse_fd, EV_REL, REL_WHEEL, (accumulator_wheel_y - prev_wheel_y) / 10);
-                            prev_wheel_y = accumulator_wheel_y;
-                        }
-                    }
                 }
             }
         }

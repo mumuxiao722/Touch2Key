@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 #define _GNU_SOURCE
+#include "config.h"
 #include "probe.h"
 #include "session.h"
 #include "util.h"
@@ -18,8 +19,8 @@ static void usage(FILE *out)
         "  touch2key probe [--test-touchscreen DEV]\n"
         "  touch2key validate --config FILE\n"
         "  touch2key run --config FILE [--game \"CMD\"]\n"
-        "                 [--backend auto|native_layer_shell|nested_gamescope|nested_sway]\n"
-        "                 [--resolution WxH] [--test-touchscreen DEV]\n"
+        "                 [--backend auto|native_layer_shell|nested_gamescope|nested_labwc]\n"
+        "                 [--resolution WxH] [--touch-mode touchpad|touchscreen]\n"
         "  touch2key --version\n"
         "\n"
         "The layout is a versioned JSON file (v1) with orientation-specific layers and controls.\n"
@@ -62,6 +63,7 @@ int main(int argc, char **argv)
         struct t2k_run_opts opts;
         memset(&opts, 0, sizeof(opts));
         opts.backend = T2K_BACKEND_AUTO;
+        opts.touch_mode = -1;
         const char *res = NULL;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -70,13 +72,18 @@ int main(int argc, char **argv)
                 opts.game_cmd = argv[++i];
             } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
                 if (t2k_parse_backend(argv[++i], &opts.backend) < 0) {
-                    T2K_ERR("run: unknown backend (use auto|native_layer_shell|nested_gamescope|nested_sway)");
+                    T2K_ERR("run: unknown backend (use auto|native_layer_shell|nested_gamescope|nested_labwc)");
                     return 2;
                 }
             } else if (strcmp(argv[i], "--resolution") == 0 && i + 1 < argc) {
                 res = argv[++i];
             } else if (strcmp(argv[i], "--inside") == 0) {
                 opts.inside = true;
+            } else if (strcmp(argv[i], "--touch-mode") == 0 && i + 1 < argc) {
+                const char *tm = argv[++i];
+                if (strcmp(tm, "touchpad") == 0) opts.touch_mode = T2K_TOUCHPAD;
+                else if (strcmp(tm, "touchscreen") == 0) opts.touch_mode = T2K_TOUCHSCREEN;
+                else { T2K_ERR("run: --touch-mode must be touchpad or touchscreen"); return 2; }
             } else if (strcmp(argv[i], "--test-touchscreen") == 0 && i + 1 < argc) {
                 opts.test_touchscreen = argv[++i];
             } else {

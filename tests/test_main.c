@@ -114,7 +114,6 @@ static void env_init(struct test_env *e, const char *json, int w, int h, bool de
     e->worker.pid = -1;
     CHECK(t2k_outputs_open(&e->out, NULL, true, err, sizeof(err)) == 0, "outputs open record: %s", err);
     t2k_input_init(&e->in, &e->cfg, &e->state, &e->out, &e->worker);
-    t2k_input_set_absinfo(&e->in, 0, 10000, 0, 10000);
     t2k_input_set_exit_cb(&e->in, test_exit_cb, &e->exit_count);
     /* initialize input engine's resize baseline */
     t2k_input_tick(&e->in, t2k_mono_ms());
@@ -129,54 +128,26 @@ static void env_free(struct test_env *e)
     t2k_config_free(&e->cfg);
 }
 
-static void ev(struct test_env *e, uint16_t type, uint16_t code, int value, uint64_t now)
-{
-    struct input_event ie;
-    memset(&ie, 0, sizeof(ie));
-    ie.type = type;
-    ie.code = code;
-    ie.value = value;
-    t2k_input_handle_event(&e->in, &ie, now);
-}
-
-static int raw_x(struct test_env *e, double px, double w)
-{
-    (void)e;
-    long v = lround(px / w * 10000.0);
-    return (int)v;
-}
-
-static int raw_y(struct test_env *e, double py, double h)
-{
-    (void)e;
-    long v = lround(py / h * 10000.0);
-    return (int)v;
-}
-
 static void touch_down(struct test_env *e, int slot, double px, double py,
                        int tid, double w, double h, uint64_t now)
 {
-    ev(e, EV_ABS, ABS_MT_SLOT, slot, now);
-    ev(e, EV_ABS, ABS_MT_TRACKING_ID, tid, now);
-    ev(e, EV_ABS, ABS_MT_POSITION_X, raw_x(e, px, w), now);
-    ev(e, EV_ABS, ABS_MT_POSITION_Y, raw_y(e, py, h), now);
-    ev(e, EV_SYN, SYN_REPORT, 0, now);
+    (void)tid; (void)w; (void)h;
+    t2k_input_touch_down(&e->in, slot, px, py);
+    t2k_input_touch_frame(&e->in, now);
 }
 
 static void touch_move(struct test_env *e, int slot, double px, double py,
                        double w, double h, uint64_t now)
 {
-    ev(e, EV_ABS, ABS_MT_SLOT, slot, now);
-    ev(e, EV_ABS, ABS_MT_POSITION_X, raw_x(e, px, w), now);
-    ev(e, EV_ABS, ABS_MT_POSITION_Y, raw_y(e, py, h), now);
-    ev(e, EV_SYN, SYN_REPORT, 0, now);
+    (void)w; (void)h;
+    t2k_input_touch_move(&e->in, slot, px, py);
+    t2k_input_touch_frame(&e->in, now);
 }
 
 static void touch_up(struct test_env *e, int slot, uint64_t now)
 {
-    ev(e, EV_ABS, ABS_MT_SLOT, slot, now);
-    ev(e, EV_ABS, ABS_MT_TRACKING_ID, -1, now);
-    ev(e, EV_SYN, SYN_REPORT, 0, now);
+    t2k_input_touch_up(&e->in, slot);
+    t2k_input_touch_frame(&e->in, now);
 }
 
 static int count_rec(const struct t2k_outputs *o, int dev, int type, int code, int value, int from)
@@ -320,7 +291,7 @@ static void test_config_validation(void)
 
     struct t2k_config defcfg;
     CHECK(t2k_config_load("layouts/default.json", &defcfg, err, sizeof(err)) == 0, "default layout validates: %s", err);
-    CHECK(defcfg.orientations[0].n_controls == 23, "default landscape controls=%d", defcfg.orientations[0].n_controls);
+    CHECK(defcfg.orientations[0].n_controls == 22, "default landscape controls=%d", defcfg.orientations[0].n_controls);
     t2k_config_free(&defcfg);
 }
 
@@ -426,21 +397,22 @@ static void test_touchpad_mouse(void)
     /* touchpad rect px x=400..500 y=350..450 */
     touch_down(&e, 2, 410, 370, 30, 1000, 500, t);
     struct te_msg m = read_tp_msg(&e, &ok);
-    CHECK(ok && m.magic == TE_IPC_MAGIC && m.type == TE_MSG_SLOT_DOWN && m.slot == 2 && m.x == 10 && m.y == 20,
+    CHECK(ok && m.magic == TE_IPC_MAGIC && m.type == TE_MSG_SLOT_DOWN && m.x == 10 && m.y == 20,
           "touchpad down local coords got slot=%d x=%d y=%d ok=%d", m.slot, m.x, m.y, ok);
+    int tp_slot_a = m.slot;
     touch_move(&e, 2, 450, 390, 1000, 500, t + 5);
     m = read_tp_msg(&e, &ok);
     CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.x == 50 && m.y == 40, "touchpad move local coords x=%d y=%d", m.x, m.y);
     /* second finger on touchpad via another slot */
     touch_down(&e, 5, 430, 380, 31, 1000, 500, t + 10);
     m = read_tp_msg(&e, &ok);
-    CHECK(ok && m.type == TE_MSG_SLOT_DOWN && m.slot == 5 && m.x == 30 && m.y == 30, "second touchpad finger routed");
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN && m.slot != tp_slot_a && m.x == 30 && m.y == 30, "second touchpad finger routed");
     touch_up(&e, 2, t + 15);
     m = read_tp_msg(&e, &ok);
-    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == 2, "touchpad up");
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == tp_slot_a, "touchpad up");
     touch_up(&e, 5, t + 20);
     m = read_tp_msg(&e, &ok);
-    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == 5, "second touchpad up");
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot != tp_slot_a, "second touchpad up");
 
     /* explicit mouse button via worker IPC (recorded dev=2) */
     int mark = e.out.nrec;
@@ -452,6 +424,21 @@ static void test_touchpad_mouse(void)
     CHECK(count_rec(&e.out, 2, EV_KEY, BTN_LEFT, 0, mark) == 0, "mouse refcount no early release");
     touch_up(&e, 1, t + 45);
     CHECK(count_rec(&e.out, 2, EV_KEY, BTN_LEFT, 0, mark) == 1, "mouse release once");
+
+    /* empty area (no control) is automatically routed to touchpad worker */
+    bool ok2 = false;
+    touch_down(&e, 7, 500, 120, 34, 1000, 500, t + 50);
+    m = read_tp_msg(&e, &ok2);
+    CHECK(ok2 && m.type == TE_MSG_SLOT_DOWN && m.x == 500 && m.y == 120,
+          "empty-area touch down -> worker touchpad (%d,%d)", m.x, m.y);
+    int bg_slot = m.slot;
+    touch_move(&e, 7, 550, 140, 1000, 500, t + 55);
+    m = read_tp_msg(&e, &ok2);
+    CHECK(ok2 && m.type == TE_MSG_SLOT_MOVE && m.slot == bg_slot && m.x == 550 && m.y == 140,
+          "empty-area touch move -> worker touchpad (%d,%d)", m.x, m.y);
+    touch_up(&e, 7, t + 60);
+    m = read_tp_msg(&e, &ok2);
+    CHECK(ok2 && m.type == TE_MSG_SLOT_UP && m.slot == bg_slot, "empty-area touch up -> worker touchpad");
     env_free(&e);
 }
 
@@ -582,33 +569,16 @@ static void test_layers_and_exit(void)
     env_free(&e);
 }
 
-static void test_rotation_and_resize(void)
+static void test_direct_and_resize(void)
 {
-    double ox, oy;
-    t2k_rotate_norm(0.2, 0.3, 0, &ox, &oy);
-    CHECK(fabs(ox - 0.2) < 1e-9 && fabs(oy - 0.3) < 1e-9, "rotate 0");
-    t2k_rotate_norm(0.2, 0.3, 90, &ox, &oy);
-    CHECK(fabs(ox - 0.7) < 1e-9 && fabs(oy - 0.2) < 1e-9, "rotate 90");
-    t2k_rotate_norm(0.2, 0.3, 180, &ox, &oy);
-    CHECK(fabs(ox - 0.8) < 1e-9 && fabs(oy - 0.7) < 1e-9, "rotate 180");
-    t2k_rotate_norm(0.2, 0.3, 270, &ox, &oy);
-    CHECK(fabs(ox - 0.3) < 1e-9 && fabs(oy - 0.8) < 1e-6, "rotate 270");
-
-    /* portrait rotation: raw point maps to portrait pbtn screen center (100,150) */
+    /* portrait orientation: compositor already provides oriented surface pixels */
     struct test_env e;
     env_init(&e, test_layout_json, 500, 1000, false);
-    /* state env_init called set_screen(500,1000); tick baseline consumed;
-       state.orient_idx should be portrait (1) */
     CHECK(e.state.orient_idx == 1, "portrait orientation index");
-    /* raw normalized (0.15, 0.8) rotates 90 -> (1-0.8, 0.15) = (0.2, 0.15) */
     int mark = e.out.nrec;
     uint64_t t = 9000;
-    ev(&e, EV_ABS, ABS_MT_SLOT, 0, t);
-    ev(&e, EV_ABS, ABS_MT_TRACKING_ID, 70, t);
-    ev(&e, EV_ABS, ABS_MT_POSITION_X, 1500, t);
-    ev(&e, EV_ABS, ABS_MT_POSITION_Y, 8000, t);
-    ev(&e, EV_SYN, SYN_REPORT, 0, t);
-    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 1, mark) == 1, "portrait rotated touch hits pbtn");
+    touch_down(&e, 0, 100, 150, 70, 500, 1000, t);
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 1, mark) == 1, "portrait surface touch hits pbtn");
     touch_up(&e, 0, t + 5);
     CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 0, mark) == 1, "portrait release");
     env_free(&e);
@@ -618,19 +588,50 @@ static void test_rotation_and_resize(void)
     mark = e.out.nrec;
     touch_down(&e, 0, 125, 75, 80, 1000, 500, t);
     CHECK(count_rec(&e.out, 0, EV_KEY, KEY_SPACE, 1, mark) == 1, "pre-resize space press");
-    /* resize to 800x500 (landscape); overlay configure would call set_screen */
     t2k_state_set_screen(&e.state, &e.cfg, 800, 500);
     t2k_input_tick(&e.in, t + 10);
     CHECK(count_rec(&e.out, 0, EV_KEY, KEY_SPACE, 0, mark) == 1, "resize cancels and releases space");
     touch_move(&e, 0, 126, 75, 800, 500, t + 20);
     CHECK(count_rec(&e.out, 0, EV_KEY, KEY_SPACE, 1, mark) == 1, "canceled finger stays canceled after resize");
     touch_up(&e, 0, t + 25);
-    /* new touch at new geometry: A rect x=0.8*800=640..720 y=300..400 -> center (680,350) */
     int mark2 = e.out.nrec;
     touch_down(&e, 1, 680, 350, 81, 800, 500, t + 30);
     CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 1, mark2) == 1, "new hit test after resize");
     touch_up(&e, 1, t + 35);
     env_free(&e);
+
+    /* touchscreen mode: empty area does NOT route to worker touchpad */
+    char err[256] = "";
+    struct t2k_config cfgt;
+    CHECK(t2k_config_parse(test_layout_json, &cfgt, err, sizeof(err)) == 0, "parse for touchscreen mode");
+    cfgt.touch_mode = T2K_TOUCHSCREEN;
+    struct t2k_state st;
+    t2k_state_init(&st, &cfgt);
+    t2k_state_set_screen(&st, &cfgt, 1000, 500);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0, "socketpair mode");
+    int fl = fcntl(sv[1], F_GETFL, 0);
+    fcntl(sv[1], F_SETFL, fl | O_NONBLOCK);
+    struct t2k_worker tw;
+    memset(&tw, 0, sizeof(tw));
+    tw.fd = sv[0];
+    tw.pid = -1;
+    struct t2k_outputs out;
+    CHECK(t2k_outputs_open(&out, NULL, true, err, sizeof(err)) == 0, "outputs for touchscreen mode");
+    struct t2k_input in;
+    t2k_input_init(&in, &cfgt, &st, &out, &tw);
+    t2k_input_tick(&in, t2k_mono_ms());
+    t2k_input_touch_down(&in, 0, 500, 120);
+    t2k_input_touch_frame(&in, 9200);
+    struct te_msg tm;
+    ssize_t rn = read(sv[1], &tm, sizeof(tm));
+    CHECK(rn < 0 && errno == EAGAIN, "touchscreen mode: empty area not routed to worker");
+    t2k_input_touch_up(&in, 0);
+    t2k_input_touch_frame(&in, 9210);
+    t2k_outputs_close(&out);
+    close(sv[0]); close(sv[1]);
+    t2k_state_destroy(&st);
+    t2k_config_free(&cfgt);
 }
 
 static void test_output_trigger_hat_and_release_all(void)
@@ -747,7 +748,12 @@ static void test_renderer(void)
     t2k_render_frame(&snap, px, snap.w, snap.h);
     uint64_t a_after = rect_sig(px, snap.w, snap.h, 800, 300, 100, 100);
     CHECK(a_after != a_before, "pressed button changes rendered glyph color");
+    /* pressed feedback: glow panel lights up; idle corner was transparent */
+    CHECK((px[320 * snap.w + 820] >> 24) > 10, "pressed button lights up glow background");
     touch_up(&e, 0, 12005);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    t2k_render_frame(&snap, px, snap.w, snap.h);
+    CHECK((px[320 * snap.w + 820] >> 24) == 0, "button glow disappears after release");
     /* switch gui layer -> resume glyph drawn */
     touch_down(&e, 1, 825, 75, 111, 1000, 500, 12010);
     touch_up(&e, 1, 12015);
@@ -766,7 +772,8 @@ static void test_renderer(void)
         "{\"id\":\"x\",\"uuid\":\"u2\",\"type\":\"button\",\"label\":\"×\",\"rect\":{\"x\":0.3,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"east\"}},"
         "{\"id\":\"t\",\"uuid\":\"u3\",\"type\":\"button\",\"label\":\"△\",\"rect\":{\"x\":0.5,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"west\"}},"
         "{\"id\":\"s\",\"uuid\":\"u4\",\"type\":\"button\",\"label\":\"□\",\"rect\":{\"x\":0.7,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"north\"}},"
-        "{\"id\":\"jump\",\"uuid\":\"u5\",\"type\":\"button\",\"label\":\"JUMP\",\"rect\":{\"x\":0.1,\"y\":0.4,\"w\":0.15,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"start\"}}"
+        "{\"id\":\"jump\",\"uuid\":\"u5\",\"type\":\"button\",\"label\":\"JUMP\",\"rect\":{\"x\":0.1,\"y\":0.4,\"w\":0.15,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"start\"}},"
+        "{\"id\":\"zh\",\"uuid\":\"u6\",\"type\":\"button\",\"label\":\"跳跃\",\"rect\":{\"x\":0.3,\"y\":0.4,\"w\":0.15,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"back\"}}"
         "]}]}}}";
     char err[256] = "";
     struct t2k_config cfg2;
@@ -782,6 +789,8 @@ static void test_renderer(void)
     CHECK(rect_nonzero(px2, snap.w, snap.h, 500, 50, 50, 50) > 20, "triangle symbol rendered");
     CHECK(rect_nonzero(px2, snap.w, snap.h, 700, 50, 50, 50) > 20, "square symbol rendered");
     CHECK(rect_nonzero(px2, snap.w, snap.h, 100, 200, 75, 50) > 20, "custom JUMP label rendered");
+    CHECK(t2k_text_is_pango(), "Pango real-text renderer active");
+    CHECK(rect_nonzero(px2, snap.w, snap.h, 300, 200, 75, 50) > 20, "Chinese label 跳跃 rendered");
     free(px2);
     t2k_state_destroy(&st2);
     t2k_config_free(&cfg2);
@@ -825,7 +834,7 @@ int main(void)
     test_keyboard_combo();
     test_multitouch_concurrent();
     test_layers_and_exit();
-    test_rotation_and_resize();
+    test_direct_and_resize();
     test_output_trigger_hat_and_release_all();
     test_renderer();
     test_default_layout_render_sizes();

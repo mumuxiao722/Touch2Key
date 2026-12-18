@@ -5,13 +5,16 @@
 #include "util.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #define OVL_MAX_BUFS 8
 
@@ -89,6 +92,48 @@ static struct shm_buf *create_buffer(struct t2k_overlay *ov, int w, int h)
     return b;
 }
 
+static void apply_input_region(struct t2k_overlay *ov, const struct t2k_snap *snap)
+{
+    if (!ov->compositor || !ov->surface || ov->width <= 0 || ov->height <= 0) return;
+    struct wl_region *region = wl_compositor_create_region((struct wl_compositor *)ov->compositor);
+    if (!region) return;
+    if (ov->cfg->touch_mode == T2K_TOUCHPAD) {
+        wl_region_add(region, 0, 0, ov->width, ov->height);
+    } else {
+        for (int i = 0; i < snap->n_controls; i++) {
+            const struct t2k_snap_ctl *sc = &snap->ctls[i];
+            if (sc->layer_idx < 0 || sc->layer_idx >= snap->n_layers) continue;
+            if (!snap->layer_visible[sc->layer_idx]) continue;
+            int x0 = (int)floor(sc->rx), y0 = (int)floor(sc->ry);
+            int x1 = (int)ceil(sc->rx + sc->rw), y1 = (int)ceil(sc->ry + sc->rh);
+            if (x1 > x0 && y1 > y0) wl_region_add(region, x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+    if (ov->pointer_hole_active) {
+        int hx = (int)floor(ov->pointer_hole_x);
+        int hy = (int)floor(ov->pointer_hole_y);
+        if (hx < 0) hx = 0;
+        if (hy < 0) hy = 0;
+        if (hx >= ov->width) hx = ov->width - 1;
+        if (hy >= ov->height) hy = ov->height - 1;
+        /* 3x3 hole tolerates fractional cursor coordinates from normalized
+         * virtual-pointer absolute motion. */
+        wl_region_subtract(region, hx - 1, hy - 1, 3, 3);
+        /* Interactive controls must never be penetrated by touch/pointer:
+         * re-add every visible control rectangle after punching the hole. */
+        for (int i = 0; i < snap->n_controls; i++) {
+            const struct t2k_snap_ctl *sc = &snap->ctls[i];
+            if (sc->layer_idx < 0 || sc->layer_idx >= snap->n_layers) continue;
+            if (!snap->layer_visible[sc->layer_idx]) continue;
+            int x0 = (int)floor(sc->rx), y0 = (int)floor(sc->ry);
+            int x1 = (int)ceil(sc->rx + sc->rw), y1 = (int)ceil(sc->ry + sc->rh);
+            if (x1 > x0 && y1 > y0) wl_region_add(region, x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+    wl_surface_set_input_region((struct wl_surface *)ov->surface, region);
+    wl_region_destroy(region);
+}
+
 static void render_now(struct t2k_overlay *ov);
 
 static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls,
@@ -137,16 +182,26 @@ static const struct zwlr_layer_surface_v1_listener ls_listener = {
     .closed = ls_closed,
 };
 
+static const struct wl_seat_listener seat_listener;
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
                        const char *iface, uint32_t version)
 {
     struct t2k_overlay *ov = data;
     if (strcmp(iface, "wl_compositor") == 0 && !ov->compositor) {
         ov->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+    } else if (strcmp(iface, "wl_subcompositor") == 0 && !ov->subcompositor) {
+        ov->subcompositor = wl_registry_bind(reg, name, &wl_subcompositor_interface, 1);
     } else if (strcmp(iface, "wl_shm") == 0 && !ov->shm) {
         ov->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, "zwlr_layer_shell_v1") == 0 && !ov->layer_shell) {
         ov->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, version < 4 ? version : 4);
+    } else if (strcmp(iface, "wl_seat") == 0 && !ov->seat) {
+        ov->seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 4 ? version : 4);
+        wl_seat_add_listener((struct wl_seat *)ov->seat, &seat_listener, ov);
+    } else if (strcmp(iface, "zwlr_virtual_pointer_manager_v1") == 0 && !ov->vpointer_manager) {
+        ov->vpointer_manager = wl_registry_bind(reg, name, &zwlr_virtual_pointer_manager_v1_interface,
+                                                version < 2 ? version : 2);
     }
 }
 
@@ -159,6 +214,410 @@ static const struct wl_registry_listener reg_listener = {
     .global = reg_global,
     .global_remove = reg_global_remove,
 };
+
+static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
+                       struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)touch; (void)serial; (void)time; (void)surface;
+    struct t2k_overlay *ov = data;
+    if (ov->touch_cb.down)
+        ov->touch_cb.down(ov->touch_cb.ud, id, wl_fixed_to_double(x), wl_fixed_to_double(y));
+}
+
+static void touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time, int32_t id)
+{
+    (void)touch; (void)serial; (void)time;
+    struct t2k_overlay *ov = data;
+    if (ov->touch_cb.up) ov->touch_cb.up(ov->touch_cb.ud, id);
+}
+
+static void touch_motion(void *data, struct wl_touch *touch, uint32_t time, int32_t id,
+                         wl_fixed_t x, wl_fixed_t y)
+{
+    (void)touch; (void)time;
+    struct t2k_overlay *ov = data;
+    if (ov->touch_cb.move)
+        ov->touch_cb.move(ov->touch_cb.ud, id, wl_fixed_to_double(x), wl_fixed_to_double(y));
+}
+
+static void touch_frame(void *data, struct wl_touch *touch)
+{
+    (void)touch;
+    struct t2k_overlay *ov = data;
+    if (ov->touch_cb.frame) ov->touch_cb.frame(ov->touch_cb.ud);
+}
+
+static void touch_cancel(void *data, struct wl_touch *touch)
+{
+    (void)touch;
+    struct t2k_overlay *ov = data;
+    if (ov->touch_cb.cancel) ov->touch_cb.cancel(ov->touch_cb.ud);
+}
+
+static const struct wl_touch_listener touch_listener = {
+    .down = touch_down,
+    .up = touch_up,
+    .motion = touch_motion,
+    .frame = touch_frame,
+    .cancel = touch_cancel,
+};
+
+static void ov_ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
+                         struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)p; (void)serial; (void)surface; (void)x; (void)y;
+    ((struct t2k_overlay *)data)->pointer_on_overlay = true;
+}
+static void ov_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface)
+{
+    (void)p; (void)serial; (void)surface;
+    ((struct t2k_overlay *)data)->pointer_on_overlay = false;
+}
+static void ov_ptr_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
+{ (void)data; (void)p; (void)t; (void)x; (void)y; }
+static void ov_ptr_button(void *data, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st)
+{ (void)data; (void)p; (void)s; (void)t; (void)b; (void)st; }
+static void ov_ptr_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v)
+{ (void)data; (void)p; (void)t; (void)a; (void)v; }
+static void ov_ptr_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
+static void ov_ptr_axis_source(void *data, struct wl_pointer *p, uint32_t a) { (void)data; (void)p; (void)a; }
+static void ov_ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
+static void ov_ptr_axis_discrete(void *data, struct wl_pointer *p, uint32_t a, int32_t v) { (void)data; (void)p; (void)a; (void)v; }
+static const struct wl_pointer_listener ov_ptr_listener = {
+    .enter = ov_ptr_enter, .leave = ov_ptr_leave, .motion = ov_ptr_motion, .button = ov_ptr_button,
+    .axis = ov_ptr_axis, .frame = ov_ptr_frame, .axis_source = ov_ptr_axis_source,
+    .axis_stop = ov_ptr_axis_stop, .axis_discrete = ov_ptr_axis_discrete,
+};
+
+static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
+{
+    struct t2k_overlay *ov = data;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ov->pointer) {
+        ov->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener((struct wl_pointer *)ov->pointer, &ov_ptr_listener, ov);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !ov->touch) {
+        ov->touch = wl_seat_get_touch(seat);
+        wl_touch_add_listener((struct wl_touch *)ov->touch, &touch_listener, ov);
+        T2K_INFO("overlay: wl_touch input ready");
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && ov->touch) {
+        wl_touch_destroy((struct wl_touch *)ov->touch);
+        ov->touch = NULL;
+    }
+}
+
+static void seat_name(void *data, struct wl_seat *seat, const char *name)
+{
+    (void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener seat_listener = {
+    .capabilities = seat_capabilities,
+    .name = seat_name,
+};
+
+static void destroy_soft_cursor(struct t2k_overlay *ov)
+{
+    if (ov->soft_sub) {
+        wl_subsurface_destroy((struct wl_subsurface *)ov->soft_sub);
+        ov->soft_sub = NULL;
+    }
+    if (ov->soft_surface) {
+        wl_surface_destroy((struct wl_surface *)ov->soft_surface);
+        ov->soft_surface = NULL;
+    }
+    if (ov->soft_buffer) {
+        wl_buffer_destroy((struct wl_buffer *)ov->soft_buffer);
+        ov->soft_buffer = NULL;
+    }
+    if (ov->soft_data && ov->soft_size) {
+        munmap(ov->soft_data, ov->soft_size);
+        ov->soft_data = NULL;
+        ov->soft_size = 0;
+    }
+    ov->soft_cursor_mapped = false;
+}
+
+static uint32_t xcur_u32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void gsettings_get_line(const char *key, char *out, size_t outlen)
+{
+    out[0] = '\0';
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd),
+             "gsettings get org.gnome.desktop.interface %s 2>/dev/null", key);
+    FILE *f = popen(cmd, "r");
+    if (!f) return;
+    if (fgets(out, (int)outlen, f)) {
+        out[strcspn(out, "\r\n")] = '\0';
+        size_t n = strlen(out);
+        if (n >= 2 && out[0] == '\'' && out[n - 1] == '\'') {
+            memmove(out, out + 1, n - 2);
+            out[n - 2] = '\0';
+        }
+    }
+    pclose(f);
+}
+
+static bool load_system_left_ptr(unsigned char **out, int *w, int *h,
+                                 int *hx, int *hy, size_t *out_size)
+{
+    char theme[64] = "";
+    const char *env_theme = getenv("XCURSOR_THEME");
+    if (env_theme && *env_theme) snprintf(theme, sizeof(theme), "%s", env_theme);
+    else gsettings_get_line("cursor-theme", theme, sizeof(theme));
+    if (!theme[0]) snprintf(theme, sizeof(theme), "Adwaita");
+
+    int want_size = 24;
+    const char *env_size = getenv("XCURSOR_SIZE");
+    if (env_size && atoi(env_size) > 0) want_size = atoi(env_size);
+    else {
+        char szbuf[32];
+        gsettings_get_line("cursor-size", szbuf, sizeof(szbuf));
+        if (atoi(szbuf) > 0) want_size = atoi(szbuf);
+    }
+    /* When the nested compositor runs at native physical pixel scale, its
+     * logical cursor size must be multiplied by the host scale factor so the
+     * cursor keeps the system's physical size. */
+    const char *cscale_env = getenv("T2K_CURSOR_SCALE");
+    if (cscale_env && *cscale_env) {
+        double cs = atof(cscale_env);
+        if (cs > 0.01 && cs < 16.0) {
+            int scaled = (int)lround((double)want_size * cs);
+            if (scaled > 0 && scaled <= 512) want_size = scaled;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (!home) home = "";
+    char paths[8][512];
+    int np = 0;
+    snprintf(paths[np++], sizeof(paths[0]), "%s/.local/share/icons/%s/cursors/left_ptr", home, theme);
+    snprintf(paths[np++], sizeof(paths[0]), "%s/.icons/%s/cursors/left_ptr", home, theme);
+    snprintf(paths[np++], sizeof(paths[0]), "/usr/share/icons/%s/cursors/left_ptr", theme);
+    snprintf(paths[np++], sizeof(paths[0]), "%s/.local/share/icons/%s/cursors/default", home, theme);
+    snprintf(paths[np++], sizeof(paths[0]), "%s/.icons/%s/cursors/default", home, theme);
+    snprintf(paths[np++], sizeof(paths[0]), "/usr/share/icons/%s/cursors/default", theme);
+    if (strcasecmp(theme, "Adwaita") != 0) {
+        snprintf(paths[np++], sizeof(paths[0]), "/usr/share/icons/Adwaita/cursors/left_ptr");
+    }
+
+    unsigned char *data = NULL;
+    size_t len = 0;
+    const char *used_path = NULL;
+    for (int k = 0; k < np && !data; k++) {
+        int fd = open(paths[k], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) < 0 || st.st_size < 16 || st.st_size > 4 * 1024 * 1024) {
+            close(fd);
+            continue;
+        }
+        len = (size_t)st.st_size;
+        data = malloc(len);
+        if (!data) { close(fd); continue; }
+        size_t got = 0;
+        while (got < len) {
+            ssize_t n = read(fd, data + got, len - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        close(fd);
+        if (got != len || memcmp(data, "Xcur", 4) != 0) {
+            free(data);
+            data = NULL;
+        } else {
+            used_path = paths[k];
+        }
+    }
+    (void)used_path;
+    if (!data) return false;
+    uint32_t hlen = xcur_u32(data + 4);
+    uint32_t ntoc = xcur_u32(data + 12);
+    if (hlen < 16 || hlen + (uint64_t)ntoc * 12 > len) { free(data); return false; }
+    uint32_t best_pos = 0, best_diff = 0xffffffffu;
+    for (uint32_t i = 0; i < ntoc; i++) {
+        const unsigned char *e = data + hlen + (size_t)i * 12;
+        uint32_t type = xcur_u32(e);
+        uint32_t subtype = xcur_u32(e + 4);
+        uint32_t pos = xcur_u32(e + 8);
+        if (type != 0xfffd0002u || (uint64_t)pos + 36 > len) continue;
+        uint32_t iw = xcur_u32(data + pos + 16);
+        uint32_t ih = xcur_u32(data + pos + 20);
+        if (iw == 0 || ih == 0 || iw > 256 || ih > 256) continue;
+        if ((uint64_t)pos + 36 + (uint64_t)iw * ih * 4 > len) continue;
+        uint32_t diff = (subtype > (uint32_t)want_size)
+            ? (subtype - (uint32_t)want_size) : ((uint32_t)want_size - subtype);
+        if (diff < best_diff) { best_diff = diff; best_pos = pos; }
+    }
+    if (best_diff == 0xffffffffu) { free(data); return false; }
+    uint32_t iw = xcur_u32(data + best_pos + 16);
+    uint32_t ih = xcur_u32(data + best_pos + 20);
+    uint32_t ixh = xcur_u32(data + best_pos + 24);
+    uint32_t iyh = xcur_u32(data + best_pos + 28);
+    size_t sz = (size_t)iw * (size_t)ih * 4;
+    unsigned char *pixels = malloc(sz);
+    if (!pixels) { free(data); return false; }
+    memcpy(pixels, data + best_pos + 36, sz);
+    free(data);
+
+    /* Adwaita's stock cursor is dark; invert its premultiplied luminance into
+     * the light variant (white arrow with dark outline) so it stays visible on
+     * Steam's dark UI while preserving theme shape, hotspots and scaling. */
+    bool invert = (strcasecmp(theme, "Adwaita") == 0 || env_theme == NULL);
+    if (invert) {
+        uint32_t *px = (uint32_t *)pixels;
+        for (uint32_t i = 0; i < iw * ih; i++) {
+            uint32_t v = px[i];
+            uint32_t a = (v >> 24) & 255u;
+            uint32_t r = (v >> 16) & 255u;
+            uint32_t g = (v >> 8) & 255u;
+            uint32_t b = v & 255u;
+            uint32_t lum = (r * 299u + g * 587u + b * 114u) / 1000u;
+            uint32_t nl = a > lum ? a - lum : 0;
+            px[i] = (a << 24) | (nl << 16) | (nl << 8) | nl;
+        }
+    }
+    *out = pixels;
+    *w = (int)iw; *h = (int)ih; *hx = (int)ixh; *hy = (int)iyh;
+    *out_size = sz;
+    return true;
+}
+
+static bool create_soft_cursor(struct t2k_overlay *ov)
+{
+    if (!ov || !ov->compositor || !ov->subcompositor || !ov->shm || !ov->surface)
+        return false;
+    unsigned char *cur_pixels = NULL;
+    int cw = 0, ch = 0, chx = 0, chy = 0;
+    size_t cur_size = 0;
+    bool loaded = load_system_left_ptr(&cur_pixels, &cw, &ch, &chx, &chy, &cur_size);
+    int size_w, size_h, hx, hy;
+    size_t sz;
+    unsigned char *pixels = NULL;
+    if (loaded) {
+        size_w = cw; size_h = ch; hx = chx; hy = chy; sz = cur_size; pixels = cur_pixels;
+    } else {
+        size_w = 32; size_h = 32; hx = 1; hy = 1;
+        sz = (size_t)size_w * size_h * 4;
+        pixels = calloc(1, sz);
+        if (!pixels) return false;
+        static const char *arrow[32] = {
+            "................................",
+            "................................",
+            ".#..............................",
+            ".##.............................",
+            ".###............................",
+            ".###............................",
+            ".##W#...........................",
+            ".##WW#..........................",
+            ".##WWW#.........................",
+            ".##WWW#.........................",
+            ".##WWWW#........................",
+            ".##WWWWW#.......................",
+            ".##WWWWWW#......................",
+            ".##WWWWWW#......................",
+            ".##WWWWWWW#.....................",
+            ".##WWWWWWWW#....................",
+            ".##WWWWWWWWW#...................",
+            ".##WWWWWWWWW#...................",
+            ".##WWWW#######..................",
+            ".##WWWW########.................",
+            ".##WW#W########.................",
+            ".##W####........................",
+            ".##W###W........................",
+            ".###.##W#.......................",
+            ".##...###.......................",
+            ".#....##W.......................",
+            "......##W#......................",
+            "......####......................",
+            ".......###......................",
+            ".......####.....................",
+            ".......###......................",
+            "................................"
+        };
+        uint32_t *px = (uint32_t *)pixels;
+        for (int y = 0; y < size_h; y++) {
+            for (int x = 0; x < size_w; x++) {
+                char ch2 = arrow[y][x];
+                if (ch2 == 'W') px[y * size_w + x] = 0xFFFFFFFFu;
+                else if (ch2 == '#') px[y * size_w + x] = 0xFF101010u;
+            }
+        }
+    }
+    const int stride = size_w * 4;
+    int fd = memfd_create("touch2key-cursor", MFD_CLOEXEC);
+    if (fd < 0) { free(pixels); return false; }
+    if (ftruncate(fd, (off_t)sz) < 0) { close(fd); free(pixels); return false; }
+    void *data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) { close(fd); free(pixels); return false; }
+    memcpy(data, pixels, sz);
+    free(pixels);
+    struct wl_shm_pool *pool = wl_shm_create_pool((struct wl_shm *)ov->shm, fd, (int32_t)sz);
+    close(fd);
+    if (!pool) { munmap(data, sz); return false; }
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, size_w, size_h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!buf) { munmap(data, sz); return false; }
+    struct wl_surface *surf = wl_compositor_create_surface((struct wl_compositor *)ov->compositor);
+    if (!surf) { wl_buffer_destroy(buf); munmap(data, sz); return false; }
+    struct wl_region *empty = wl_compositor_create_region((struct wl_compositor *)ov->compositor);
+    if (empty) {
+        wl_surface_set_input_region(surf, empty);
+        wl_region_destroy(empty);
+    }
+    struct wl_subsurface *sub = wl_subcompositor_get_subsurface(
+        (struct wl_subcompositor *)ov->subcompositor, surf,
+        (struct wl_surface *)ov->surface);
+    if (!sub) { wl_surface_destroy(surf); wl_buffer_destroy(buf); munmap(data, sz); return false; }
+    wl_subsurface_set_desync(sub);
+    ov->soft_sub = sub;
+    ov->soft_surface = surf;
+    ov->soft_buffer = buf;
+    ov->soft_data = data;
+    ov->soft_size = sz;
+    ov->soft_w = size_w;
+    ov->soft_h = size_h;
+    ov->soft_hx = hx;
+    ov->soft_hy = hy;
+    ov->soft_px = -9999;
+    ov->soft_py = -9999;
+    ov->soft_cursor_mapped = false;
+    return true;
+}
+
+static void update_soft_cursor(struct t2k_overlay *ov, double x, double y)
+{
+    if (!ov || !ov->configured || ov->closed || ov->failed) return;
+    if (!ov->soft_sub) {
+        if (!create_soft_cursor(ov)) return;
+    }
+    int px = (int)lround(x) - ov->soft_hx;
+    int py = (int)lround(y) - ov->soft_hy;
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    if (px > ov->width - ov->soft_w) px = ov->width - ov->soft_w;
+    if (py > ov->height - ov->soft_h) py = ov->height - ov->soft_h;
+    if (!ov->soft_cursor_mapped) {
+        wl_surface_attach((struct wl_surface *)ov->soft_surface,
+                          (struct wl_buffer *)ov->soft_buffer, 0, 0);
+        wl_surface_damage_buffer((struct wl_surface *)ov->soft_surface, 0, 0,
+                                 ov->soft_w, ov->soft_h);
+        wl_surface_commit((struct wl_surface *)ov->soft_surface);
+        ov->soft_cursor_mapped = true;
+    } else if (px == ov->soft_px && py == ov->soft_py) {
+        return;
+    }
+    ov->soft_px = px;
+    ov->soft_py = py;
+    wl_subsurface_set_position((struct wl_subsurface *)ov->soft_sub, px, py);
+    wl_surface_commit((struct wl_surface *)ov->surface);
+    wl_display_flush((struct wl_display *)ov->display);
+}
 
 static void render_now(struct t2k_overlay *ov)
 {
@@ -175,6 +634,7 @@ static void render_now(struct t2k_overlay *ov)
         snap.h = ov->height;
     }
     t2k_render_frame(&snap, (uint32_t *)b->data, ov->width, ov->height);
+    apply_input_region(ov, &snap);
     ov->pending_redraw = false;
     wl_surface_attach((struct wl_surface *)ov->surface, b->buffer, 0, 0);
     wl_surface_damage_buffer((struct wl_surface *)ov->surface, 0, 0, ov->width, ov->height);
@@ -182,12 +642,21 @@ static void render_now(struct t2k_overlay *ov)
     wl_display_flush((struct wl_display *)ov->display);
 }
 
+void t2k_overlay_set_touch_callbacks(struct t2k_overlay *ov, const struct t2k_overlay_touch_cb *cb)
+{
+    if (!ov) return;
+    if (cb) ov->touch_cb = *cb;
+    else memset(&ov->touch_cb, 0, sizeof(ov->touch_cb));
+}
+
 int t2k_overlay_start(struct t2k_overlay *ov, const struct t2k_config *cfg,
                       struct t2k_state *state)
 {
+    struct t2k_overlay_touch_cb saved_cb = ov->touch_cb;
     memset(ov, 0, sizeof(*ov));
     ov->cfg = cfg;
     ov->state = state;
+    ov->touch_cb = saved_cb;
     struct wl_display *dpy = wl_display_connect(NULL);
     if (!dpy) {
         T2K_ERR("overlay: cannot connect to Wayland display");
@@ -208,6 +677,15 @@ int t2k_overlay_start(struct t2k_overlay *ov, const struct t2k_config *cfg,
         t2k_overlay_destroy(ov);
         return 3;
     }
+    if (ov->vpointer_manager) {
+        ov->vpointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
+            (struct zwlr_virtual_pointer_manager_v1 *)ov->vpointer_manager,
+            NULL);
+        if (ov->vpointer) T2K_INFO("overlay: wlr virtual pointer ready");
+        else T2K_WARN("overlay: failed to create virtual pointer; touchpad mouse injection disabled");
+    } else {
+        T2K_WARN("overlay: zwlr_virtual_pointer_manager_v1 unavailable; touchpad mouse injection disabled");
+    }
     struct wl_surface *surface = wl_compositor_create_surface((struct wl_compositor *)ov->compositor);
     ov->surface = surface;
     struct zwlr_layer_surface_v1 *ls = zwlr_layer_shell_v1_get_layer_surface(
@@ -222,10 +700,7 @@ int t2k_overlay_start(struct t2k_overlay *ov, const struct t2k_config *cfg,
     zwlr_layer_surface_v1_set_exclusive_zone(ls, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(ls,
         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-    struct wl_region *empty = wl_compositor_create_region((struct wl_compositor *)ov->compositor);
-    wl_region_add(empty, 0, 0, 0, 0);
-    wl_surface_set_input_region(surface, empty);
-    wl_region_destroy(empty);
+    /* Input region is set per frame in render_now() according to touch_mode. */
     wl_surface_commit(surface);
     for (int i = 0; i < 100 && !ov->configured && !ov->closed && !ov->failed; i++) {
         if (wl_display_roundtrip(dpy) < 0) break;
@@ -244,6 +719,27 @@ void t2k_overlay_destroy(struct t2k_overlay *ov)
 {
     if (!ov) return;
     destroy_buffers(ov);
+    destroy_soft_cursor(ov);
+    if (ov->vpointer) {
+        zwlr_virtual_pointer_v1_destroy((struct zwlr_virtual_pointer_v1 *)ov->vpointer);
+        ov->vpointer = NULL;
+    }
+    if (ov->vpointer_manager) {
+        zwlr_virtual_pointer_manager_v1_destroy((struct zwlr_virtual_pointer_manager_v1 *)ov->vpointer_manager);
+        ov->vpointer_manager = NULL;
+    }
+    if (ov->pointer) {
+        wl_pointer_destroy((struct wl_pointer *)ov->pointer);
+        ov->pointer = NULL;
+    }
+    if (ov->touch) {
+        wl_touch_destroy((struct wl_touch *)ov->touch);
+        ov->touch = NULL;
+    }
+    if (ov->seat) {
+        wl_seat_destroy((struct wl_seat *)ov->seat);
+        ov->seat = NULL;
+    }
     if (ov->layer_surface) {
         zwlr_layer_surface_v1_destroy((struct zwlr_layer_surface_v1 *)ov->layer_surface);
         ov->layer_surface = NULL;
@@ -259,6 +755,10 @@ void t2k_overlay_destroy(struct t2k_overlay *ov)
     if (ov->shm) {
         wl_shm_destroy((struct wl_shm *)ov->shm);
         ov->shm = NULL;
+    }
+    if (ov->subcompositor) {
+        wl_subcompositor_destroy((struct wl_subcompositor *)ov->subcompositor);
+        ov->subcompositor = NULL;
     }
     if (ov->compositor) {
         wl_compositor_destroy((struct wl_compositor *)ov->compositor);
@@ -320,6 +820,70 @@ void t2k_overlay_redraw(struct t2k_overlay *ov)
 {
     if (!ov || !ov->configured || ov->closed || ov->failed) return;
     render_now(ov);
+}
+
+
+bool t2k_overlay_has_virtual_pointer(const struct t2k_overlay *ov)
+{
+    return ov && ov->vpointer != NULL;
+}
+
+bool t2k_overlay_pointer_on_overlay(const struct t2k_overlay *ov)
+{
+    return ov && ov->pointer_on_overlay;
+}
+
+void t2k_overlay_set_pointer_hole(struct t2k_overlay *ov, bool active, double x, double y)
+{
+    if (!ov || !ov->configured || ov->closed || ov->failed) return;
+    bool changed = (ov->pointer_hole_active != active) ||
+                   (active && (floor(ov->pointer_hole_x) != floor(x) || floor(ov->pointer_hole_y) != floor(y)));
+    ov->pointer_hole_active = active;
+    ov->pointer_hole_x = x;
+    ov->pointer_hole_y = y;
+    if (!changed) return;
+    struct t2k_snap snap;
+    t2k_state_snapshot(ov->state, ov->cfg, &snap);
+    if (snap.w != ov->width || snap.h != ov->height) { snap.w = ov->width; snap.h = ov->height; }
+    apply_input_region(ov, &snap);
+    wl_surface_commit((struct wl_surface *)ov->surface);
+    wl_display_flush((struct wl_display *)ov->display);
+}
+
+void t2k_overlay_vpointer_motion_absolute(struct t2k_overlay *ov, double x, double y)
+{
+    if (!ov || !ov->vpointer) return;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > ov->width) x = ov->width;
+    if (y > ov->height) y = ov->height;
+    uint32_t t = (uint32_t)t2k_mono_ms();
+    zwlr_virtual_pointer_v1_motion_absolute((struct zwlr_virtual_pointer_v1 *)ov->vpointer,
+                                            t, (uint32_t)lround(x), (uint32_t)lround(y),
+                                            (uint32_t)ov->width, (uint32_t)ov->height);
+    zwlr_virtual_pointer_v1_frame((struct zwlr_virtual_pointer_v1 *)ov->vpointer);
+    wl_display_flush((struct wl_display *)ov->display);
+    update_soft_cursor(ov, x, y);
+}
+
+void t2k_overlay_vpointer_button(struct t2k_overlay *ov, uint32_t button, bool pressed)
+{
+    if (!ov || !ov->vpointer) return;
+    uint32_t t = (uint32_t)t2k_mono_ms();
+    zwlr_virtual_pointer_v1_button((struct zwlr_virtual_pointer_v1 *)ov->vpointer,
+                                   t, button, pressed ? 1 : 0);
+    zwlr_virtual_pointer_v1_frame((struct zwlr_virtual_pointer_v1 *)ov->vpointer);
+    wl_display_flush((struct wl_display *)ov->display);
+}
+
+void t2k_overlay_vpointer_axis(struct t2k_overlay *ov, uint32_t axis, double value)
+{
+    if (!ov || !ov->vpointer) return;
+    uint32_t t = (uint32_t)t2k_mono_ms();
+    zwlr_virtual_pointer_v1_axis((struct zwlr_virtual_pointer_v1 *)ov->vpointer,
+                                 t, axis, wl_fixed_from_double(value));
+    zwlr_virtual_pointer_v1_frame((struct zwlr_virtual_pointer_v1 *)ov->vpointer);
+    wl_display_flush((struct wl_display *)ov->display);
 }
 
 bool t2k_overlay_has_pending(const struct t2k_overlay *ov)

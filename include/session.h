@@ -1,4 +1,4 @@
-/* Session launcher (native / nested gamescope / nested sway) and inner session.
+/* Session launcher (native / nested gamescope / nested labwc) and inner session.
  * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef T2K_SESSION_H
@@ -12,6 +12,7 @@ struct t2k_run_opts {
     const char *game_cmd;
     enum t2k_backend backend;
     int width, height;          /* --resolution override for nested gamescope */
+    int touch_mode;             /* -1 = config default, else enum t2k_touch_mode */
     bool inside;                /* internal: already inside target compositor */
     const char *test_touchscreen; /* diagnostic/test-only devnode override */
 };

@@ -21,6 +21,11 @@ enum control_type {
     CTL_LAYER_SWITCH
 };
 
+enum t2k_touch_mode {
+    T2K_TOUCHPAD = 0,     /* empty areas slide the virtual mouse (default) */
+    T2K_TOUCHSCREEN = 1   /* empty areas pass touch through to the application */
+};
+
 struct t2k_rect_n {
     double x, y, w, h; /* x/y normalized to screen; w/h relative to short edge */
 };
@@ -78,6 +83,7 @@ struct t2k_config {
     char hint_skin[32];
     int version;
     int combo_delay_ms;
+    enum t2k_touch_mode touch_mode;
     struct t2k_controller_cfg controllers[T2K_MAX_CONTROLLERS];
     int n_controllers;
     struct t2k_orientation orientations[2];

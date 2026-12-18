@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "render.h"
+#include "util.h"
 #include <ctype.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <string.h>
 
@@ -264,8 +266,8 @@ static void glyph_for_cp(uint32_t cp, unsigned char rows[5])
     }
 }
 
-static void draw_text(struct fb *fb, double cx, double cy, const char *text,
-                      double max_w, double max_h, uint32_t color)
+static void draw_text_bitmap(struct fb *fb, double cx, double cy, const char *text,
+                             double max_w, double max_h, uint32_t color)
 {
     if (!text || !*text || max_w <= 0 || max_h <= 0) return;
     uint32_t cps[64];
@@ -304,6 +306,136 @@ static void draw_text(struct fb *fb, double cx, double cy, const char *text,
     }
 }
 
+/* ---- Real text rendering via Pango/Cairo (dlopen, no extra deps) ---- */
+typedef struct _cairo cairo_t;
+typedef struct _cairo_surface cairo_surface_t;
+typedef struct _PangoLayout PangoLayout;
+typedef struct _PangoFontDescription PangoFontDescription;
+
+static struct {
+    bool tried;
+    bool ok;
+    void *libcairo, *libpangocairo, *libpango, *libgobject;
+    cairo_surface_t *(*image_surface_create_for_data)(unsigned char *, int, int, int, int);
+    cairo_t *(*create)(cairo_surface_t *);
+    void (*destroy)(cairo_t *);
+    void (*surface_destroy)(cairo_surface_t *);
+    void (*surface_flush)(cairo_surface_t *);
+    void (*surface_mark_dirty)(cairo_surface_t *);
+    void (*set_source_rgba)(cairo_t *, double, double, double, double);
+    void (*move_to)(cairo_t *, double, double);
+    PangoLayout *(*pango_cairo_create_layout)(cairo_t *);
+    void (*pango_cairo_show_layout)(cairo_t *, PangoLayout *);
+    PangoFontDescription *(*pango_font_description_from_string)(const char *);
+    void (*pango_font_description_set_absolute_size)(PangoFontDescription *, double);
+    void (*pango_font_description_free)(PangoFontDescription *);
+    void (*pango_layout_set_text)(PangoLayout *, const char *, int);
+    void (*pango_layout_set_font_description)(PangoLayout *, const PangoFontDescription *);
+    void (*pango_layout_get_pixel_size)(PangoLayout *, int *, int *);
+    void (*g_object_unref)(void *);
+} tp;
+
+static cairo_t *g_cr;
+static cairo_surface_t *g_cr_surface;
+
+#define LOAD_SYM(var, lib, name) do { *(void **)(&(var)) = dlsym((lib), (name)); if (!(var)) return; } while (0)
+
+static void text_backend_init(void)
+{
+    if (tp.tried) return;
+    tp.tried = true;
+    tp.libcairo = dlopen("libcairo.so.2", RTLD_LAZY | RTLD_LOCAL);
+    tp.libpangocairo = dlopen("libpangocairo-1.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+    tp.libpango = dlopen("libpango-1.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+    tp.libgobject = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!tp.libcairo || !tp.libpangocairo || !tp.libpango || !tp.libgobject) goto fail;
+    LOAD_SYM(tp.image_surface_create_for_data, tp.libcairo, "cairo_image_surface_create_for_data");
+    LOAD_SYM(tp.create, tp.libcairo, "cairo_create");
+    LOAD_SYM(tp.destroy, tp.libcairo, "cairo_destroy");
+    LOAD_SYM(tp.surface_destroy, tp.libcairo, "cairo_surface_destroy");
+    LOAD_SYM(tp.surface_flush, tp.libcairo, "cairo_surface_flush");
+    LOAD_SYM(tp.surface_mark_dirty, tp.libcairo, "cairo_surface_mark_dirty");
+    LOAD_SYM(tp.set_source_rgba, tp.libcairo, "cairo_set_source_rgba");
+    LOAD_SYM(tp.move_to, tp.libcairo, "cairo_move_to");
+    LOAD_SYM(tp.pango_cairo_create_layout, tp.libpangocairo, "pango_cairo_create_layout");
+    LOAD_SYM(tp.pango_cairo_show_layout, tp.libpangocairo, "pango_cairo_show_layout");
+    LOAD_SYM(tp.pango_font_description_from_string, tp.libpango, "pango_font_description_from_string");
+    LOAD_SYM(tp.pango_font_description_set_absolute_size, tp.libpango, "pango_font_description_set_absolute_size");
+    LOAD_SYM(tp.pango_font_description_free, tp.libpango, "pango_font_description_free");
+    LOAD_SYM(tp.pango_layout_set_text, tp.libpango, "pango_layout_set_text");
+    LOAD_SYM(tp.pango_layout_set_font_description, tp.libpango, "pango_layout_set_font_description");
+    LOAD_SYM(tp.pango_layout_get_pixel_size, tp.libpango, "pango_layout_get_pixel_size");
+    LOAD_SYM(tp.g_object_unref, tp.libgobject, "g_object_unref");
+    tp.ok = true;
+    T2K_INFO("text renderer: pango/cairo real-text backend ready (CJK via fontconfig)");
+    return;
+fail:
+    tp.ok = false;
+    T2K_INFO("text renderer: pango/cairo unavailable, using built-in ASCII/symbol bitmap fallback");
+}
+
+bool t2k_text_is_pango(void)
+{
+    text_backend_init();
+    return tp.ok;
+}
+
+static void draw_text_pango(cairo_t *cr, double cx, double cy, const char *text,
+                            double max_w, double max_h, uint32_t color)
+{
+    double a = (double)((color >> 24) & 0xff) / 255.0;
+    if (a <= 0.0) return;
+    double r = (double)((color >> 16) & 0xff) / 255.0 / a;
+    double g = (double)((color >> 8) & 0xff) / 255.0 / a;
+    double b = (double)(color & 0xff) / 255.0 / a;
+    if (r > 1) r = 1;
+    if (g > 1) g = 1;
+    if (b > 1) b = 1;
+    PangoLayout *layout = tp.pango_cairo_create_layout(cr);
+    if (!layout) return;
+    PangoFontDescription *desc = tp.pango_font_description_from_string("Sans Bold");
+    if (!desc) { tp.g_object_unref(layout); return; }
+    tp.pango_layout_set_text(layout, text, -1);
+    /* measure at a reference size, then scale to fit the control box */
+    double base_px = 64.0;
+    tp.pango_font_description_set_absolute_size(desc, base_px * 1024.0);
+    tp.pango_layout_set_font_description(layout, desc);
+    int w = 0, h = 0;
+    tp.pango_layout_get_pixel_size(layout, &w, &h);
+    if (w <= 0 || h <= 0) {
+        tp.pango_font_description_free(desc);
+        tp.g_object_unref(layout);
+        return;
+    }
+    double scale = max_w / (double)w;
+    double sy = max_h / (double)h;
+    if (sy < scale) scale = sy;
+    double px = base_px * scale;
+    if (px < 4.0) px = 4.0;
+    if (px > 4096.0) px = 4096.0;
+    tp.pango_font_description_set_absolute_size(desc, px * 1024.0);
+    tp.pango_layout_set_font_description(layout, desc);
+    tp.pango_layout_get_pixel_size(layout, &w, &h);
+    double x = floor(cx - (double)w * 0.5);
+    double y = floor(cy - (double)h * 0.5);
+    tp.set_source_rgba(cr, r, g, b, a);
+    tp.move_to(cr, x, y);
+    tp.pango_cairo_show_layout(cr, layout);
+    tp.pango_font_description_free(desc);
+    tp.g_object_unref(layout);
+}
+
+static void draw_text(struct fb *fb, double cx, double cy, const char *text,
+                      double max_w, double max_h, uint32_t color)
+{
+    if (!text || !*text || max_w <= 0 || max_h <= 0) return;
+    if (g_cr) {
+        draw_text_pango(g_cr, cx, cy, text, max_w, max_h, color);
+        return;
+    }
+    draw_text_bitmap(fb, cx, cy, text, max_w, max_h, color);
+}
+
 /* Buttons are rendered directly as their (customizable) character labels,
  * with no background box/border, per 2026-12-18 design feedback. */
 static void draw_button(struct fb *fb, const struct t2k_snap_ctl *sc)
@@ -318,8 +450,27 @@ static void draw_button(struct fb *fb, const struct t2k_snap_ctl *sc)
     } else if (c->action.kind == ACT_EXIT) {
         text = pressed ? col_rgba(255, 120, 120, 1.0) : col_rgba(255, 150, 150, 0.85);
     } else {
-        text = pressed ? col_rgba(70, 210, 255, 1.0)
+        text = pressed ? col_rgba(255, 255, 255, 1.0)
                        : (active ? col_rgba(160, 230, 255, 0.95) : col_rgba(245, 248, 255, 0.86));
+    }
+    if (pressed) {
+        /* Button press feedback: glow/light-up panel only while pressed;
+         * idle controls remain plain text without any box. */
+        uint32_t glow_fill, glow_border;
+        if (c->type == CTL_LAYER_SWITCH) {
+            glow_fill = col_rgba(255, 176, 32, 0.34);
+            glow_border = col_rgba(255, 220, 120, 0.92);
+        } else if (c->action.kind == ACT_EXIT) {
+            glow_fill = col_rgba(232, 64, 64, 0.38);
+            glow_border = col_rgba(255, 140, 140, 0.92);
+        } else {
+            glow_fill = col_rgba(40, 190, 255, 0.34);
+            glow_border = col_rgba(130, 225, 255, 0.95);
+        }
+        double radius = sc->rh * 0.22;
+        if (radius > sc->rw * 0.35) radius = sc->rw * 0.35;
+        fill_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, radius, glow_fill);
+        stroke_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, radius, 2.0, glow_border);
     }
     draw_text(fb, sc->rx + sc->rw * 0.5, sc->ry + sc->rh * 0.5,
               c->label, sc->rw * 0.92, sc->rh * 0.82, text);
@@ -331,6 +482,7 @@ static void draw_joystick(struct fb *fb, const struct t2k_snap_ctl *sc)
     double cy = sc->ry + sc->rh * 0.5;
     double radius = (sc->rw < sc->rh ? sc->rw : sc->rh) * 0.5;
     if (radius <= 1) return;
+    /* Floating joystick: body follows the touch-down origin (confirmed good). */
     double base_x = cx, base_y = cy;
     if (sc->joy_active) {
         base_x = sc->base_nx * fb->w;
@@ -394,8 +546,18 @@ void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int 
 {
     if (!snap || !pixels || w <= 0 || h <= 0) return;
     memset(pixels, 0, (size_t)w * (size_t)h * 4);
+    text_backend_init();
+    g_cr = NULL;
+    g_cr_surface = NULL;
+    if (tp.ok) {
+        g_cr_surface = tp.image_surface_create_for_data((unsigned char *)pixels, 0, w, h, w * 4);
+        if (g_cr_surface) {
+            tp.surface_mark_dirty(g_cr_surface);
+            g_cr = tp.create(g_cr_surface);
+        }
+    }
     struct fb fb = { .px = pixels, .w = w, .h = h };
-    if (snap->n_controls <= 0) return;
+    if (snap->n_controls <= 0) goto done;
     for (int i = 0; i < snap->n_controls; i++) {
         const struct t2k_snap_ctl *sc = &snap->ctls[i];
         if (sc->layer_idx < 0 || sc->layer_idx >= snap->n_layers) continue;
@@ -416,4 +578,10 @@ void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int 
             break;
         }
     }
+done:
+    if (g_cr_surface) tp.surface_flush(g_cr_surface);
+    if (g_cr) tp.destroy(g_cr);
+    if (g_cr_surface) tp.surface_destroy(g_cr_surface);
+    g_cr = NULL;
+    g_cr_surface = NULL;
 }

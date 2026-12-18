@@ -6,10 +6,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 static double clampd(double v, double lo, double hi)
 {
     if (v < lo) return lo;
@@ -24,19 +20,6 @@ static int clampi(int v, int lo, int hi)
     return v;
 }
 
-void t2k_rotate_norm(double nx, double ny, int rotation, double *ox, double *oy)
-{
-    double x = nx, y = ny;
-    switch (rotation) {
-    case 90: x = 1.0 - ny; y = nx; break;
-    case 180: x = 1.0 - nx; y = 1.0 - ny; break;
-    case 270: x = ny; y = 1.0 - nx; break;
-    default: break;
-    }
-    *ox = clampd(x, 0.0, 1.0);
-    *oy = clampd(y, 0.0, 1.0);
-}
-
 void t2k_input_init(struct t2k_input *in, const struct t2k_config *cfg,
                     struct t2k_state *state, struct t2k_outputs *out,
                     struct t2k_worker *worker)
@@ -46,16 +29,6 @@ void t2k_input_init(struct t2k_input *in, const struct t2k_config *cfg,
     in->state = state;
     in->out = out;
     in->worker = worker;
-    in->abs_x_min = 0; in->abs_x_max = 1;
-    in->abs_y_min = 0; in->abs_y_max = 1;
-}
-
-void t2k_input_set_absinfo(struct t2k_input *in, int min_x, int max_x, int min_y, int max_y)
-{
-    in->abs_x_min = min_x;
-    in->abs_x_max = (max_x > min_x) ? max_x : min_x + 1;
-    in->abs_y_min = min_y;
-    in->abs_y_max = (max_y > min_y) ? max_y : min_y + 1;
 }
 
 void t2k_input_set_exit_cb(struct t2k_input *in, void (*cb)(void *), void *ud)
@@ -80,27 +53,12 @@ static void send_tp(struct t2k_input *in, uint32_t type, int slot, int x, int y)
     (void)t2k_worker_send(in->worker, &m);
 }
 
-static void raw_to_norm(struct t2k_input *in, int raw_x, int raw_y, int orient_idx,
-                        double *nx, double *ny, double *fx, double *fy)
-{
-    double rx = (double)(raw_x - in->abs_x_min) / (double)(in->abs_x_max - in->abs_x_min);
-    double ry = (double)(raw_y - in->abs_y_min) / (double)(in->abs_y_max - in->abs_y_min);
-    rx = clampd(rx, 0.0, 1.0);
-    ry = clampd(ry, 0.0, 1.0);
-    int rot = 0;
-    if (orient_idx >= 0 && orient_idx < in->cfg->n_orientations)
-        rot = in->cfg->orientations[orient_idx].touch_rotation;
-    t2k_rotate_norm(rx, ry, rot, nx, ny);
-    *fx = *nx * (double)in->state->screen_w;
-    *fy = *ny * (double)in->state->screen_h;
-}
-
 static int control_occupied_by_other(struct t2k_input *in, int slot_index, int rt_idx)
 {
     for (int i = 0; i < T2K_MAX_SLOTS; i++) {
         if (i == slot_index) continue;
         const struct t2k_finger *f = &in->slots[i].fg;
-        if (in->slots[i].present && f->assigned && f->rt_idx == rt_idx) return 1;
+        if (in->slots[i].present && f->assigned && !f->bg_touchpad && f->rt_idx == rt_idx) return 1;
     }
     return 0;
 }
@@ -153,7 +111,15 @@ static void release_finger_action(struct t2k_input *in, int slot_idx, bool cance
 {
     struct t2k_slot *slot = &in->slots[slot_idx];
     struct t2k_finger *f = &slot->fg;
-    if (!f->assigned || !f->ctl) return;
+    if (!f->assigned) return;
+    if (f->bg_touchpad) {
+        send_tp(in, cancel ? TE_MSG_SLOT_CANCEL : TE_MSG_SLOT_UP, slot_idx, 0, 0);
+        f->assigned = false;
+        f->bg_touchpad = false;
+        memset(&f->combo, 0, sizeof(f->combo));
+        return;
+    }
+    if (!f->ctl) return;
     const struct t2k_control *c = f->ctl;
     struct t2k_orient_rt *rt = &in->state->orients[f->orient_idx];
     struct t2k_ctl_rt *cr = &rt->ctls[f->rt_idx];
@@ -203,7 +169,7 @@ static void cancel_hidden_fingers(struct t2k_input *in, int oi)
     int cur = in->state->current_layer[oi];
     for (int i = 0; i < T2K_MAX_SLOTS; i++) {
         struct t2k_finger *f = &in->slots[i].fg;
-        if (!in->slots[i].present || !f->assigned || f->orient_idx != oi) continue;
+        if (!in->slots[i].present || !f->assigned || f->bg_touchpad || f->orient_idx != oi) continue;
         if (!t2k_layer_visible(o, f->layer_idx, cur)) {
             f->canceled = true;
             release_finger_action(in, i, true);
@@ -349,26 +315,42 @@ static void process_dpad(struct t2k_input *in, struct t2k_finger *f,
     cr->knob_dy = kdy;
 }
 
-static void finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_ms)
+static bool finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_ms)
 {
     struct t2k_slot *slot = &in->slots[slot_idx];
     struct t2k_finger *f = &slot->fg;
     int oi = in->state->orient_idx;
-    if (oi < 0 || oi >= in->cfg->n_orientations) return;
-    if (in->state->screen_w <= 0 || in->state->screen_h <= 0) return;
-    double nx, ny, fx, fy;
-    raw_to_norm(in, slot->raw_x, slot->raw_y, oi, &nx, &ny, &fx, &fy);
+    if (oi < 0 || oi >= in->cfg->n_orientations) return false;
+    if (in->state->screen_w <= 0 || in->state->screen_h <= 0) return false;
+    double fx = slot->down_x, fy = slot->down_y;
     int li = -1, local = -1, rt_idx = -1;
     const struct t2k_control *c = NULL;
-    if (!hit_test_locked(in, oi, fx, fy, &li, &local, &rt_idx, &c)) return;
+    if (!hit_test_locked(in, oi, fx, fy, &li, &local, &rt_idx, &c)) {
+        if (in->cfg->touch_mode == T2K_TOUCHSCREEN) return false;
+        /* Empty area acts as touchpad (relative mouse via worker). */
+        f->assigned = true;
+        f->bg_touchpad = true;
+        f->output_pressed = false;
+        f->canceled = false;
+        f->slot_index = slot_idx;
+        f->orient_idx = oi;
+        f->ctl = NULL;
+        int lx = (int)lround(fx), ly = (int)lround(fy);
+        send_tp(in, TE_MSG_SLOT_DOWN, slot_idx, lx, ly);
+        f->tip_last_lx = lx;
+        f->tip_last_ly = ly;
+        f->tip_last_valid = true;
+        return false;
+    }
     const struct action_spec *a = &c->action;
     if (c->type == CTL_JOYSTICK || (c->type == CTL_DPAD && a->kind == ACT_DPAD) ||
         c->type == CTL_LAYER_SWITCH) {
-        if (control_occupied_by_other(in, slot_idx, rt_idx)) return;
+        if (control_occupied_by_other(in, slot_idx, rt_idx)) return false;
     }
-    if (a->kind == ACT_EXIT && control_occupied_by_other(in, slot_idx, rt_idx)) return;
+    if (a->kind == ACT_EXIT && control_occupied_by_other(in, slot_idx, rt_idx)) return false;
 
     f->assigned = true;
+    f->bg_touchpad = false;
     f->output_pressed = false;
     f->canceled = false;
     f->slot_index = slot_idx;
@@ -378,8 +360,6 @@ static void finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_
     f->ctl = c;
     f->last_fx = fx;
     f->last_fy = fy;
-    f->last_raw_x = slot->raw_x;
-    f->last_raw_y = slot->raw_y;
     f->origin_px = fx;
     f->origin_py = fy;
     f->tip_last_valid = false;
@@ -400,20 +380,20 @@ static void finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_
                      in->cfg->orientations[oi].layers[target].id, c->id);
             cancel_hidden_fingers(in, oi);
         }
-        return;
+        return true;
     }
     if (c->type == CTL_JOYSTICK || a->kind == ACT_JOYSTICK) {
         cr->active_count++;
         cr->joy_active = true;
         process_joystick(in, f, fx, fy, w, h, true);
-        return;
+        return true;
     }
     if (c->type == CTL_DPAD && a->kind == ACT_DPAD) {
         cr->active_count++;
         cr->dpad_active = true;
         cr->dir_x = cr->dir_y = 0;
         process_dpad(in, f, fx, fy, w, h, true);
-        return;
+        return true;
     }
     if (a->kind == ACT_TOUCHPAD) {
         double rx, ry, rw, rh;
@@ -426,7 +406,7 @@ static void finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_
         f->tip_last_valid = true;
         cr->active_count++;
         cr->tp_count++;
-        return;
+        return true;
     }
     if (a->kind == ACT_EXIT) {
         cr->active_count++;
@@ -434,9 +414,8 @@ static void finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_
         f->output_pressed = true;
         T2K_INFO("exit button pressed: control %s", c->id);
         if (in->request_exit) in->request_exit(in->exit_ud);
-        return;
+        return true;
     }
-    /* press-based button actions: key/pad/trigger/hat dir/mouse/combo */
     cr->active_count++;
     cr->press_count++;
     f->output_pressed = true;
@@ -445,21 +424,30 @@ static void finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_
     } else if (a->kind != ACT_NONE) {
         t2k_outputs_acquire(in->out, a);
     }
+    return true;
 }
 
-static void finger_move_locked(struct t2k_input *in, int slot_idx, uint64_t now_ms)
+static bool finger_move_locked(struct t2k_input *in, int slot_idx, uint64_t now_ms)
 {
     struct t2k_slot *slot = &in->slots[slot_idx];
     struct t2k_finger *f = &slot->fg;
-    if (!f->assigned || !f->ctl) return;
-    if (f->orient_idx != in->state->orient_idx) return;
-    if (in->state->screen_w <= 0 || in->state->screen_h <= 0) return;
-    double nx, ny, fx, fy;
-    raw_to_norm(in, slot->raw_x, slot->raw_y, f->orient_idx, &nx, &ny, &fx, &fy);
+    if (!f->assigned) return false;
+    if (in->state->screen_w <= 0 || in->state->screen_h <= 0) return false;
+    double fx = slot->x, fy = slot->y;
+    if (f->bg_touchpad) {
+        int lx = (int)lround(fx), ly = (int)lround(fy);
+        if (!f->tip_last_valid || lx != f->tip_last_lx || ly != f->tip_last_ly) {
+            send_tp(in, TE_MSG_SLOT_MOVE, slot_idx, lx, ly);
+            f->tip_last_lx = lx;
+            f->tip_last_ly = ly;
+            f->tip_last_valid = true;
+        }
+        return false;
+    }
+    if (!f->ctl) return false;
+    if (f->orient_idx != in->state->orient_idx) return false;
     f->last_fx = fx;
     f->last_fy = fy;
-    f->last_raw_x = slot->raw_x;
-    f->last_raw_y = slot->raw_y;
     const struct t2k_control *c = f->ctl;
     const struct action_spec *a = &c->action;
     struct t2k_orient_rt *rt = &in->state->orients[f->orient_idx];
@@ -476,15 +464,15 @@ static void finger_move_locked(struct t2k_input *in, int slot_idx, uint64_t now_
                 if (cr->press_count > 0) cr->press_count--;
             }
         }
-        return;
+        return true;
     }
     if (c->type == CTL_JOYSTICK || a->kind == ACT_JOYSTICK) {
         process_joystick(in, f, fx, fy, w, h, false);
-        return;
+        return true;
     }
     if (c->type == CTL_DPAD && a->kind == ACT_DPAD) {
         process_dpad(in, f, fx, fy, w, h, false);
-        return;
+        return true;
     }
     if (a->kind == ACT_TOUCHPAD) {
         double rx, ry, rw, rh;
@@ -492,18 +480,13 @@ static void finger_move_locked(struct t2k_input *in, int slot_idx, uint64_t now_
         int lx = (int)lround(fx - rx);
         int ly = (int)lround(fy - ry);
         if (!f->tip_last_valid || lx != f->tip_last_lx || ly != f->tip_last_ly) {
-            struct te_msg m = t2k_te_msg(TE_MSG_SLOT_MOVE);
-            m.slot = slot_idx;
-            m.x = lx;
-            m.y = ly;
-            if (in->worker && in->worker->fd >= 0) (void)t2k_worker_send(in->worker, &m);
+            send_tp(in, TE_MSG_SLOT_MOVE, slot_idx, lx, ly);
             f->tip_last_lx = lx;
             f->tip_last_ly = ly;
             f->tip_last_valid = true;
         }
-        return;
+        return true;
     }
-    /* press-based actions: slip cancel */
     if (!f->canceled) {
         double rx, ry, rw, rh;
         t2k_ctl_rect(c, w, h, &rx, &ry, &rw, &rh);
@@ -517,13 +500,17 @@ static void finger_move_locked(struct t2k_input *in, int slot_idx, uint64_t now_
         }
     }
     (void)now_ms;
+    return true;
 }
 
-static void finger_up_locked(struct t2k_input *in, int slot_idx)
+static void finger_up_locked(struct t2k_input *in, int slot_idx, bool cancel)
 {
     struct t2k_slot *slot = &in->slots[slot_idx];
     struct t2k_finger *f = &slot->fg;
-    if (f->assigned) release_finger_action(in, slot_idx, false);
+    if (f->assigned) {
+        if (cancel) f->canceled = true;
+        release_finger_action(in, slot_idx, cancel);
+    }
     memset(f, 0, sizeof(*f));
 }
 
@@ -555,43 +542,64 @@ static void process_active_combos_locked(struct t2k_input *in, uint64_t now_ms, 
     if (next_due) *next_due = nd;
 }
 
-void t2k_input_handle_event(struct t2k_input *in, const struct input_event *ev, uint64_t now_ms)
+static int find_touch_slot(struct t2k_input *in, int id)
 {
-    switch (ev->type) {
-    case EV_ABS:
-        if (ev->code == ABS_MT_SLOT) {
-            if (ev->value >= 0 && ev->value < T2K_MAX_SLOTS) in->cur_slot = ev->value;
-        } else if (ev->code == ABS_MT_TRACKING_ID) {
-            struct t2k_slot *s = &in->slots[in->cur_slot];
-            if (ev->value >= 0) {
-                if (s->present && s->tid != ev->value) s->f_up = true;
-                s->present = true;
-                s->tid = ev->value;
-                s->f_new_contact = true;
-            } else {
-                if (s->present) s->f_up = true;
-                s->present = false;
-                s->tid = -1;
-                s->f_new_contact = false;
-            }
-        } else if (ev->code == ABS_MT_POSITION_X) {
-            in->slots[in->cur_slot].raw_x = ev->value;
-            in->slots[in->cur_slot].f_pos_set = true;
-        } else if (ev->code == ABS_MT_POSITION_Y) {
-            in->slots[in->cur_slot].raw_y = ev->value;
-            in->slots[in->cur_slot].f_pos_set = true;
-        }
-        break;
-    case EV_SYN:
-        if (ev->code == SYN_REPORT || ev->code == SYN_DROPPED)
-            t2k_input_flush_frame(in, now_ms);
-        break;
-    default:
-        break;
+    for (int i = 0; i < T2K_MAX_SLOTS; i++)
+        if (in->slots[i].present && in->slots[i].touch_id == id) return i;
+    return -1;
+}
+
+void t2k_input_touch_down(struct t2k_input *in, int id, double x, double y)
+{
+    if (find_touch_slot(in, id) >= 0) return;
+    for (int i = 0; i < T2K_MAX_SLOTS; i++) {
+        struct t2k_slot *s = &in->slots[i];
+        if (s->present || s->f_up || s->f_new_contact) continue;
+        memset(s, 0, sizeof(*s));
+        s->touch_id = id;
+        s->present = true;
+        s->f_new_contact = true;
+        s->x = s->down_x = clampd(x, 0.0, in->state->screen_w > 0 ? (double)in->state->screen_w : 1e9);
+        s->y = s->down_y = clampd(y, 0.0, in->state->screen_h > 0 ? (double)in->state->screen_h : 1e9);
+        s->f_pos_set = true;
+        return;
     }
 }
 
-void t2k_input_flush_frame(struct t2k_input *in, uint64_t now_ms)
+void t2k_input_touch_move(struct t2k_input *in, int id, double x, double y)
+{
+    int idx = find_touch_slot(in, id);
+    if (idx < 0) return;
+    struct t2k_slot *s = &in->slots[idx];
+    s->x = clampd(x, 0.0, in->state->screen_w > 0 ? (double)in->state->screen_w : 1e9);
+    s->y = clampd(y, 0.0, in->state->screen_h > 0 ? (double)in->state->screen_h : 1e9);
+    s->f_pos_set = true;
+}
+
+void t2k_input_touch_up(struct t2k_input *in, int id)
+{
+    int idx = find_touch_slot(in, id);
+    if (idx < 0) return;
+    struct t2k_slot *s = &in->slots[idx];
+    s->present = false;
+    s->f_up = true;
+    s->f_cancel = false;
+    s->f_new_contact = false;
+}
+
+void t2k_input_touch_cancel(struct t2k_input *in)
+{
+    for (int i = 0; i < T2K_MAX_SLOTS; i++) {
+        struct t2k_slot *s = &in->slots[i];
+        if (!s->present) continue;
+        s->present = false;
+        s->f_up = true;
+        s->f_cancel = true;
+        s->f_new_contact = false;
+    }
+}
+
+void t2k_input_touch_frame(struct t2k_input *in, uint64_t now_ms)
 {
     bool changed = false;
     bool call_notify = false;
@@ -606,19 +614,24 @@ void t2k_input_flush_frame(struct t2k_input *in, uint64_t now_ms)
     for (int i = 0; i < T2K_MAX_SLOTS; i++) {
         struct t2k_slot *s = &in->slots[i];
         if (s->f_up) {
-            finger_up_locked(in, i);
+            bool was_visual = s->fg.assigned && !s->fg.bg_touchpad;
+            finger_up_locked(in, i, s->f_cancel);
             s->f_up = false;
+            s->f_cancel = false;
+            s->touch_id = -1;
             s->f_pos_set = false;
-            changed = true;
+            if (was_visual) changed = true;
         }
     }
     for (int i = 0; i < T2K_MAX_SLOTS; i++) {
         struct t2k_slot *s = &in->slots[i];
         if (s->f_new_contact && s->present) {
-            finger_down_locked(in, i, now_ms);
+            bool vis = finger_down_locked(in, i, now_ms);
             s->f_new_contact = false;
+            s->last_x = s->down_x;
+            s->last_y = s->down_y;
             s->f_pos_set = false;
-            changed = true;
+            if (vis) changed = true;
         }
     }
     for (int i = 0; i < T2K_MAX_SLOTS; i++) {
@@ -626,11 +639,14 @@ void t2k_input_flush_frame(struct t2k_input *in, uint64_t now_ms)
         struct t2k_finger *f = &s->fg;
         if (!s->present || !f->assigned) {
             s->f_pos_set = false;
+            s->last_x = s->x;
+            s->last_y = s->y;
             continue;
         }
-        if (s->raw_x != f->last_raw_x || s->raw_y != f->last_raw_y) {
-            finger_move_locked(in, i, now_ms);
-            changed = true;
+        if (s->x != s->last_x || s->y != s->last_y) {
+            if (finger_move_locked(in, i, now_ms)) changed = true;
+            s->last_x = s->x;
+            s->last_y = s->y;
         }
         s->f_pos_set = false;
         if (f->combo.active) combo_advance(in, f, now_ms);
@@ -671,9 +687,12 @@ void t2k_input_release_all(struct t2k_input *in)
             s->fg.canceled = true;
             release_finger_action(in, i, true);
         }
+        s->present = false;
         s->f_new_contact = false;
         s->f_up = false;
+        s->f_cancel = false;
         s->f_pos_set = false;
+        s->touch_id = -1;
         memset(&s->fg, 0, sizeof(s->fg));
     }
     for (int oi = 0; oi < in->cfg->n_orientations; oi++)

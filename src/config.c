@@ -508,6 +508,7 @@ int t2k_config_parse(const char *json_text, struct t2k_config *cfg, char *err, s
     memset(cfg, 0, sizeof(*cfg));
     if (err && errlen) err[0] = '\0';
     cfg->gamepad_controller = cfg->kbd_controller = cfg->mouse_controller = -1;
+    cfg->touch_mode = T2K_TOUCHPAD;
     char jerr[256] = "";
     struct json_value *root = json_parse(json_text, jerr, sizeof(jerr));
     if (!root) {
@@ -545,6 +546,16 @@ int t2k_config_parse(const char *json_text, struct t2k_config *cfg, char *err, s
         return -1;
     }
     copy_str(cfg->hint_skin, sizeof(cfg->hint_skin), skin);
+    const char *tmode = json_get_string(root, "touch_mode");
+    if (tmode) {
+        if (strcmp(tmode, "touchpad") == 0) cfg->touch_mode = T2K_TOUCHPAD;
+        else if (strcmp(tmode, "touchscreen") == 0) cfg->touch_mode = T2K_TOUCHSCREEN;
+        else {
+            seterr(err, errlen, "touch_mode must be 'touchpad' or 'touchscreen' (got '%s')", tmode);
+            json_free(root);
+            return -1;
+        }
+    }
     cfg->combo_delay_ms = 30;
     if (json_object_get(root, "combo_delay_ms")) {
         int cd = 30;

@@ -15,6 +15,14 @@ XDG_XML := protocols/xdg-shell.xml
 XDG_H := $(BUILD)/xdg-shell-client-protocol.h
 XDG_C := $(BUILD)/xdg-shell-protocol.c
 XDG_OBJ := $(BUILD)/xdg-shell-protocol.o
+VP_XML := protocols/wlr-virtual-pointer-unstable-v1.xml
+VP_H := $(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.h
+VP_C := $(BUILD)/wlr-virtual-pointer-unstable-v1-protocol.c
+VP_OBJ := $(BUILD)/wlr-virtual-pointer-unstable-v1-protocol.o
+XDGO_XML := protocols/xdg-output-unstable-v1.xml
+XDGO_H := $(BUILD)/xdg-output-unstable-v1-client-protocol.h
+XDGO_C := $(BUILD)/xdg-output-unstable-v1-protocol.c
+XDGO_OBJ := $(BUILD)/xdg-output-unstable-v1-protocol.o
 
 LIB_SRCS := src/util.c src/json.c src/semantics.c src/config.c src/state.c \
             src/worker.c src/output.c src/input.c src/render.c src/probe.c \
@@ -23,12 +31,13 @@ LIB_OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(LIB_SRCS))
 MAIN_OBJ := $(BUILD)/main.o
 TARGET := $(BUILD)/touch2key
 WORKER := $(BUILD)/touch2key-te-worker
+WLSCALE := $(BUILD)/libtouch2key-wlscale.so
 
 TEST_SRCS := tests/test_main.c
 TEST_BIN := $(BUILD)/test_touch2key
 INJECT_BIN := $(BUILD)/touch_inject
 
-all: $(TARGET) $(WORKER)
+all: $(TARGET) $(WORKER) $(WLSCALE)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -51,18 +60,40 @@ $(XDG_C): $(XDG_XML) | $(BUILD)
 $(XDG_OBJ): $(XDG_C) $(XDG_H) | $(BUILD)
 	$(CC) $(CFLAGS) -c $(XDG_C) -o $@
 
+$(VP_H): $(VP_XML) | $(BUILD)
+	wayland-scanner client-header $< $@
+
+$(VP_C): $(VP_XML) | $(BUILD)
+	wayland-scanner private-code $< $@
+
+$(VP_OBJ): $(VP_C) $(VP_H) | $(BUILD)
+	$(CC) $(CFLAGS) -c $(VP_C) -o $@
+
+$(XDGO_H): $(XDGO_XML) | $(BUILD)
+	wayland-scanner client-header $< $@
+
+$(XDGO_C): $(XDGO_XML) | $(BUILD)
+	wayland-scanner private-code $< $@
+
+$(XDGO_OBJ): $(XDGO_C) $(XDGO_H) | $(BUILD)
+	$(CC) $(CFLAGS) -c $(XDGO_C) -o $@
+
 HDRS := $(wildcard include/*.h)
-$(BUILD)/%.o: src/%.c $(HDRS) $(PROTO_H) | $(BUILD)
+$(BUILD)/%.o: src/%.c $(HDRS) $(PROTO_H) $(VP_H) $(XDGO_H) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(TARGET): $(LIB_OBJS) $(MAIN_OBJ) $(PROTO_OBJ) $(XDG_OBJ) | $(BUILD)
+$(TARGET): $(LIB_OBJS) $(MAIN_OBJ) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 $(WORKER): src/te_worker.c include/te_ipc.h | $(BUILD)
 	$(CC) -O2 -g -std=c11 -Wall -Wextra -Iinclude $< -o $@ -lpthread
 
-$(TEST_BIN): $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) | $(BUILD)
-	$(CC) $(CFLAGS) $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) -o $@ $(LDFLAGS)
+$(WLSCALE): src/wlscale_shim.c $(XDG_H) | $(BUILD)
+	$(CC) -O2 -g -std=c11 -Wall -Wextra -fPIC -shared -Iinclude -I$(BUILD) \
+		src/wlscale_shim.c -o $@ $(shell pkg-config --libs wayland-client) -ldl
+
+$(TEST_BIN): $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) $(TEST_SRCS) $(LIB_OBJS) $(PROTO_OBJ) $(XDG_OBJ) $(VP_OBJ) $(XDGO_OBJ) -o $@ $(LDFLAGS)
 
 $(INJECT_BIN): tests/touch_inject.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@

@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include "xdg-output-unstable-v1-client-protocol.h"
 
 static bool test_bit(const unsigned long *bits, int bit)
 {
@@ -205,14 +206,16 @@ struct output_query {
     int transform;
     bool mode_seen;
     bool done;
+    int xdg_logical_w, xdg_logical_h;
 };
 
 static void oq_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
                         int32_t pw, int32_t ph, int32_t subpixel, const char *make,
                         const char *model, int32_t transform)
 {
-    (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)subpixel;
-    (void)make; (void)model; (void)transform;
+    (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)subpixel;
+    (void)make; (void)model;
+    ((struct output_query *)data)->transform = transform;
 }
 
 static void oq_mode(void *data, struct wl_output *o, uint32_t flags,
@@ -258,9 +261,50 @@ static const struct wl_output_listener oq_listener = {
     .description = oq_description,
 };
 
+static void xo_logical_position(void *data, struct zxdg_output_v1 *xo,
+                                int32_t x, int32_t y)
+{
+    (void)data; (void)xo; (void)x; (void)y;
+}
+
+static void xo_logical_size(void *data, struct zxdg_output_v1 *xo,
+                            int32_t w, int32_t h)
+{
+    (void)xo;
+    struct output_query *q = data;
+    q->xdg_logical_w = w;
+    q->xdg_logical_h = h;
+}
+
+static void xo_done(void *data, struct zxdg_output_v1 *xo)
+{
+    (void)xo;
+    ((struct output_query *)data)->done = true;
+}
+
+static void xo_name(void *data, struct zxdg_output_v1 *xo, const char *name)
+{
+    (void)data; (void)xo; (void)name;
+}
+
+static void xo_description(void *data, struct zxdg_output_v1 *xo, const char *desc)
+{
+    (void)data; (void)xo; (void)desc;
+}
+
+static const struct zxdg_output_v1_listener xo_listener = {
+    .logical_position = xo_logical_position,
+    .logical_size = xo_logical_size,
+    .done = xo_done,
+    .name = xo_name,
+    .description = xo_description,
+};
+
 struct oq_globals {
     struct wl_output *output;
     uint32_t version;
+    struct zxdg_output_manager_v1 *xdg_mgr;
+    bool has_viewporter;
 };
 
 static void oq_reg_global(void *data, struct wl_registry *reg, uint32_t name,
@@ -271,6 +315,13 @@ static void oq_reg_global(void *data, struct wl_registry *reg, uint32_t name,
         uint32_t v = version < 4 ? version : 4;
         g->version = v;
         g->output = wl_registry_bind(reg, name, &wl_output_interface, v);
+    } else if (!g->xdg_mgr && strcmp(iface, "zxdg_output_manager_v1") == 0) {
+        uint32_t v = version < 3 ? version : 3;
+        if (v < 1) v = 1;
+        g->xdg_mgr = wl_registry_bind(reg, name,
+                                      &zxdg_output_manager_v1_interface, v);
+    } else if (strcmp(iface, "wp_viewporter") == 0) {
+        g->has_viewporter = true;
     }
 }
 
@@ -284,8 +335,10 @@ static const struct wl_registry_listener oq_reg_listener = {
     .global_remove = oq_reg_remove,
 };
 
-int t2k_query_output_size(const char *display_name, int *w, int *h)
+int t2k_query_output_info(const char *display_name, struct t2k_output_info *out)
 {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
     struct wl_display *dpy = wl_display_connect(display_name);
     if (!dpy) return -1;
     struct oq_globals g;
@@ -293,6 +346,7 @@ int t2k_query_output_size(const char *display_name, int *w, int *h)
     struct wl_registry *reg = wl_display_get_registry(dpy);
     wl_registry_add_listener(reg, &oq_reg_listener, &g);
     if (wl_display_roundtrip(dpy) < 0 || !g.output) {
+        if (g.xdg_mgr) zxdg_output_manager_v1_destroy(g.xdg_mgr);
         wl_registry_destroy(reg);
         wl_display_disconnect(dpy);
         return -1;
@@ -301,26 +355,51 @@ int t2k_query_output_size(const char *display_name, int *w, int *h)
     memset(&q, 0, sizeof(q));
     q.scale = 1;
     wl_output_add_listener(g.output, &oq_listener, &q);
-    /* two roundtrips: initial state + done event */
-    wl_display_roundtrip(dpy);
-    if (!q.done) wl_display_roundtrip(dpy);
-    int rw = q.mode_w / (q.scale > 0 ? q.scale : 1);
-    int rh = q.mode_h / (q.scale > 0 ? q.scale : 1);
-    if (q.mode_w <= 0 || q.mode_h <= 0) {
-        wl_output_destroy(g.output);
-        wl_registry_destroy(reg);
-        wl_display_disconnect(dpy);
-        return -1;
+    struct zxdg_output_v1 *xo = NULL;
+    if (g.xdg_mgr) {
+        xo = zxdg_output_manager_v1_get_xdg_output(g.xdg_mgr, g.output);
+        if (xo) zxdg_output_v1_add_listener(xo, &xo_listener, &q);
     }
-    if (q.transform == WL_OUTPUT_TRANSFORM_90 || q.transform == WL_OUTPUT_TRANSFORM_270 ||
-        q.transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 || q.transform == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
-        int t = rw; rw = rh; rh = t;
+    /* Two or three roundtrips: initial wl_output state and xdg-output
+     * logical size may be split across wl_output.done boundaries. */
+    for (int i = 0; i < 4; i++) {
+        if (wl_display_roundtrip(dpy) < 0) break;
+        if (q.mode_seen && (!xo || (q.xdg_logical_w > 0 && q.xdg_logical_h > 0)))
+            break;
     }
-    *w = rw;
-    *h = rh;
+    bool ok = (q.mode_w > 0 && q.mode_h > 0);
+    if (ok) {
+        bool swap = (q.transform == WL_OUTPUT_TRANSFORM_90 ||
+                     q.transform == WL_OUTPUT_TRANSFORM_270 ||
+                     q.transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+                     q.transform == WL_OUTPUT_TRANSFORM_FLIPPED_270);
+        out->mode_w = swap ? q.mode_h : q.mode_w;
+        out->mode_h = swap ? q.mode_w : q.mode_h;
+        out->scale = q.scale > 0 ? q.scale : 1;
+        if (q.xdg_logical_w > 0 && q.xdg_logical_h > 0) {
+            out->logical_w = q.xdg_logical_w;
+            out->logical_h = q.xdg_logical_h;
+            out->has_xdg_output = true;
+        } else {
+            out->logical_w = out->mode_w / out->scale;
+            out->logical_h = out->mode_h / out->scale;
+        }
+        out->has_viewporter = g.has_viewporter;
+    }
+    if (xo) zxdg_output_v1_destroy(xo);
+    if (g.xdg_mgr) zxdg_output_manager_v1_destroy(g.xdg_mgr);
     wl_output_destroy(g.output);
     wl_registry_destroy(reg);
     wl_display_disconnect(dpy);
+    return ok ? 0 : -1;
+}
+
+int t2k_query_output_size(const char *display_name, int *w, int *h)
+{
+    struct t2k_output_info info;
+    if (t2k_query_output_info(display_name, &info) < 0) return -1;
+    *w = info.logical_w;
+    *h = info.logical_h;
     return 0;
 }
 
@@ -418,18 +497,18 @@ void t2k_detect_gamescope(bool *installed, bool *meets_min, char *version, size_
     if (ok) *meets_min = (maj > 3) || (maj == 3 && min >= 17);
 }
 
-void t2k_detect_sway(bool *installed, char *version, size_t vlen)
+void t2k_detect_labwc(bool *installed, char *version, size_t vlen)
 {
-    *installed = command_in_path("sway");
+    *installed = command_in_path("labwc");
     version[0] = '\0';
     if (!*installed) return;
     char buf[512];
-    run_capture("sway --version 2>&1", buf, sizeof(buf));
-    char *vp = strstr(buf, "sway version ");
+    run_capture("labwc --version 2>&1", buf, sizeof(buf));
+    char *vp = strstr(buf, "labwc ");
     if (vp) {
-        vp += strlen("sway version ");
+        vp += strlen("labwc ");
         size_t i = 0;
-        while (vp[i] && vp[i] != '\n' && vp[i] != '\r' && i + 1 < vlen) {
+        while (vp[i] && vp[i] != ' ' && vp[i] != '\n' && vp[i] != '\r' && i + 1 < vlen) {
             version[i] = vp[i];
             i++;
         }
@@ -447,7 +526,7 @@ void t2k_probe_all(struct t2k_probe_result *r, const char *touchscreen_override)
                           r->layer_shell_detail, sizeof(r->layer_shell_detail));
     t2k_detect_gamescope(&r->gamescope_installed, &r->gamescope_meets_min,
                          r->gamescope_version, sizeof(r->gamescope_version));
-    t2k_detect_sway(&r->sway_installed, r->sway_version, sizeof(r->sway_version));
+    t2k_detect_labwc(&r->labwc_installed, r->labwc_version, sizeof(r->labwc_version));
     if (t2k_query_output_size(disp, &r->outer_w, &r->outer_h) < 0) {
         r->outer_w = 0;
         r->outer_h = 0;
@@ -461,13 +540,13 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
     if (reason && reason_len) reason[0] = '\0';
     if (requested == T2K_BACKEND_AUTO) {
         if (r->layer_shell_available && r->layer_shell_has_required) return T2K_BACKEND_NATIVE;
+        if (r->labwc_installed) return T2K_BACKEND_NESTED_LABWC;
         if (r->gamescope_installed && r->gamescope_meets_min) return T2K_BACKEND_NESTED_GAMESCOPE;
-        if (r->sway_installed) return T2K_BACKEND_NESTED_SWAY;
         if (reason) {
             if (!r->layer_shell_available)
-                snprintf(reason, reason_len, "current compositor lacks zwlr_layer_shell_v1; install gamescope >= 3.17.0 or sway for a nested session");
+                snprintf(reason, reason_len, "current compositor lacks zwlr_layer_shell_v1; install labwc or gamescope >= 3.17.0 for a nested session");
             else if (!r->gamescope_meets_min)
-                snprintf(reason, reason_len, "gamescope version '%s' < 3.17.0 and sway unavailable",
+                snprintf(reason, reason_len, "gamescope version '%s' < 3.17.0 and labwc unavailable",
                          r->gamescope_version[0] ? r->gamescope_version : "not found");
             else
                 snprintf(reason, reason_len, "no usable compositor backend");
@@ -491,12 +570,12 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
         }
         return T2K_BACKEND_NESTED_GAMESCOPE;
     }
-    if (requested == T2K_BACKEND_NESTED_SWAY) {
-        if (!r->sway_installed) {
-            if (reason) snprintf(reason, reason_len, "sway executable not found");
+    if (requested == T2K_BACKEND_NESTED_LABWC) {
+        if (!r->labwc_installed) {
+            if (reason) snprintf(reason, reason_len, "labwc executable not found");
             return T2K_BACKEND_UNAVAILABLE;
         }
-        return T2K_BACKEND_NESTED_SWAY;
+        return T2K_BACKEND_NESTED_LABWC;
     }
     return T2K_BACKEND_UNAVAILABLE;
 }
@@ -506,7 +585,7 @@ const char *t2k_backend_name(enum t2k_backend b)
     switch (b) {
     case T2K_BACKEND_NATIVE: return "native_layer_shell";
     case T2K_BACKEND_NESTED_GAMESCOPE: return "nested_gamescope";
-    case T2K_BACKEND_NESTED_SWAY: return "nested_sway";
+    case T2K_BACKEND_NESTED_LABWC: return "nested_labwc";
     case T2K_BACKEND_AUTO: return "auto";
     default: return "unavailable";
     }
@@ -517,6 +596,6 @@ int t2k_parse_backend(const char *name, enum t2k_backend *out)
     if (!name || strcmp(name, "auto") == 0) { *out = T2K_BACKEND_AUTO; return 0; }
     if (strcmp(name, "native_layer_shell") == 0 || strcmp(name, "native") == 0) { *out = T2K_BACKEND_NATIVE; return 0; }
     if (strcmp(name, "nested_gamescope") == 0) { *out = T2K_BACKEND_NESTED_GAMESCOPE; return 0; }
-    if (strcmp(name, "nested_sway") == 0) { *out = T2K_BACKEND_NESTED_SWAY; return 0; }
+    if (strcmp(name, "nested_labwc") == 0) { *out = T2K_BACKEND_NESTED_LABWC; return 0; }
     return -1;
 }

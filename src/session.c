@@ -87,115 +87,6 @@ static int wait_event_node(const char *name, char *out, size_t outlen, int timeo
     }
 }
 
-/* ---------------- input thread ---------------- */
-struct input_ctx {
-    struct t2k_input engine;
-    int ts_fd;
-    int timerfd;
-    int wake_fd;
-    int notify_fd;
-    atomic_int running;
-    atomic_int fatal;
-    char fatal_reason[160];
-    pthread_t thread;
-    bool thread_started;
-};
-
-static void input_notify(void *ud)
-{
-    struct input_ctx *ctx = ud;
-    uint64_t one = 1;
-    ssize_t n = write(ctx->notify_fd, &one, sizeof(one));
-    (void)n;
-}
-
-static void arm_timer(int timerfd, uint64_t now_ms, uint64_t next_ms)
-{
-    struct itimerspec its;
-    memset(&its, 0, sizeof(its));
-    if (next_ms > 0) {
-        uint64_t delta = next_ms > now_ms ? next_ms - now_ms : 0;
-        if (delta < 1) delta = 1;
-        its.it_value.tv_sec = (time_t)(delta / 1000);
-        its.it_value.tv_nsec = (long)((delta % 1000) * 1000000ull);
-    }
-    timerfd_settime(timerfd, 0, &its, NULL);
-}
-
-static void *input_thread_main(void *arg)
-{
-    struct input_ctx *ctx = arg;
-    struct pollfd pfds[3];
-    while (atomic_load(&ctx->running)) {
-        uint64_t now = t2k_mono_ms();
-        uint64_t next = t2k_input_tick(&ctx->engine, now);
-        arm_timer(ctx->timerfd, now, next);
-        int timeout = 100;
-        if (next > 0) {
-            uint64_t d = next > now ? next - now : 1;
-            if (d < (uint64_t)timeout) timeout = (int)d;
-            if (timeout < 1) timeout = 1;
-        }
-        pfds[0].fd = ctx->ts_fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        pfds[1].fd = ctx->timerfd;
-        pfds[1].events = POLLIN;
-        pfds[1].revents = 0;
-        pfds[2].fd = ctx->wake_fd;
-        pfds[2].events = POLLIN;
-        pfds[2].revents = 0;
-        int pr = poll(pfds, 3, timeout);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            snprintf(ctx->fatal_reason, sizeof(ctx->fatal_reason), "poll failed: %s", strerror(errno));
-            atomic_store(&ctx->fatal, 1);
-            break;
-        }
-        if (pfds[2].revents & POLLIN) {
-            uint64_t v;
-            while (read(ctx->wake_fd, &v, sizeof(v)) > 0) {}
-            if (!atomic_load(&ctx->running)) break;
-        }
-        if (pfds[1].revents & POLLIN) {
-            uint64_t v;
-            while (read(ctx->timerfd, &v, sizeof(v)) > 0) {}
-            t2k_input_tick(&ctx->engine, t2k_mono_ms());
-        }
-        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            snprintf(ctx->fatal_reason, sizeof(ctx->fatal_reason), "touchscreen device error/hangup");
-            atomic_store(&ctx->fatal, 1);
-            break;
-        }
-        if (pfds[0].revents & POLLIN) {
-            struct input_event evs[64];
-            for (;;) {
-                ssize_t n = read(ctx->ts_fd, evs, sizeof(evs));
-                if (n > 0) {
-                    size_t count = (size_t)n / sizeof(struct input_event);
-                    for (size_t i = 0; i < count; i++)
-                        t2k_input_handle_event(&ctx->engine, &evs[i], t2k_mono_ms());
-                    if (count > 0) continue;
-                    break;
-                }
-                if (n < 0 && errno == EINTR) continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                if (n == 0) {
-                    snprintf(ctx->fatal_reason, sizeof(ctx->fatal_reason), "touchscreen EOF");
-                } else {
-                    snprintf(ctx->fatal_reason, sizeof(ctx->fatal_reason), "touchscreen read: %s", strerror(errno));
-                }
-                atomic_store(&ctx->fatal, 1);
-                break;
-            }
-            if (atomic_load(&ctx->fatal)) break;
-        }
-    }
-    t2k_input_release_all(&ctx->engine);
-    input_notify(ctx);
-    return NULL;
-}
-
 /* ---------------- inner session ---------------- */
 struct inner_runtime {
     struct t2k_config cfg;
@@ -203,8 +94,12 @@ struct inner_runtime {
     struct t2k_worker worker;
     struct t2k_outputs outputs;
     struct t2k_overlay overlay;
-    struct input_ctx input;
-    int ts_fd;
+    struct t2k_input input;
+    int mouse_fd;
+    double vcur_x, vcur_y;
+    bool vcur_init;
+    struct { uint32_t button; bool pressed; uint64_t deadline_ms; } pbtn[8];
+    int npbtn;
     pid_t game_pid;
     atomic_int exit_requested;
     char exit_reason[128];
@@ -215,10 +110,43 @@ static void request_exit_cb(void *ud)
     struct inner_runtime *rt = ud;
     atomic_store(&rt->exit_requested, 1);
     snprintf(rt->exit_reason, sizeof(rt->exit_reason), "exit input button");
-    struct input_ctx *ic = &rt->input;
-    uint64_t one = 1;
-    ssize_t n = write(ic->notify_fd, &one, sizeof(one));
-    (void)n;
+}
+
+static void ov_touch_flush(struct inner_runtime *rt)
+{
+    t2k_input_touch_frame(&rt->input, t2k_mono_ms());
+}
+
+static void ov_touch_down(void *ud, int id, double x, double y)
+{
+    struct inner_runtime *rt = ud;
+    t2k_input_touch_down(&rt->input, id, x, y);
+    ov_touch_flush(rt);
+}
+static void ov_touch_move(void *ud, int id, double x, double y)
+{
+    struct inner_runtime *rt = ud;
+    t2k_input_touch_move(&rt->input, id, x, y);
+    ov_touch_flush(rt);
+}
+static void ov_touch_up(void *ud, int id)
+{
+    struct inner_runtime *rt = ud;
+    t2k_input_touch_up(&rt->input, id);
+    ov_touch_flush(rt);
+}
+static void ov_touch_cancel(void *ud)
+{
+    struct inner_runtime *rt = ud;
+    t2k_input_touch_cancel(&rt->input);
+    ov_touch_flush(rt);
+}
+static void ov_touch_frame(void *ud)
+{
+    struct inner_runtime *rt = ud;
+    /* Most events are flushed immediately above because gamescope does not
+     * always emit wl_touch.frame after up; frame is a harmless extra flush. */
+    ov_touch_flush(rt);
 }
 
 static void spawn_game(struct inner_runtime *rt, const char *cmd)
@@ -231,8 +159,8 @@ static void spawn_game(struct inner_runtime *rt, const char *cmd)
     if (pid == 0) {
         t2k_child_setup();
         setenv("T2K_GAME_CMD", cmd, 1);
-        /* eval in this process group; a TERM from parent-death kills the
-         * whole group (including grandchildren of pipelines/launchers). */
+        /* Keep the shell alive as a process-group leader so a TERM from
+         * parent-death kills the whole game process group reliably. */
         execl("/bin/sh", "sh", "-c",
               "trap 'kill -KILL -- -$$ 2>/dev/null; exit 137' TERM HUP INT; "
               "eval \"$T2K_GAME_CMD\" & child=$!; wait \"$child\"",
@@ -262,13 +190,29 @@ static void stop_game(struct inner_runtime *rt)
     rt->game_pid = -1;
 }
 
+static void flush_pending_buttons(struct inner_runtime *rt)
+{
+    if (rt->npbtn <= 0) return;
+    uint64_t now = t2k_mono_ms();
+    bool on_overlay = t2k_overlay_pointer_on_overlay(&rt->overlay);
+    bool expired = now >= rt->pbtn[0].deadline_ms;
+    if (on_overlay && !expired) return;
+    if (!on_overlay) {
+        for (int i = 0; i < rt->npbtn; i++)
+            t2k_overlay_vpointer_button(&rt->overlay, rt->pbtn[i].button, rt->pbtn[i].pressed);
+    }
+    /* if expired while pointer never left overlay (cursor over a control),
+     * drop the click rather than leaking it to the overlay */
+    rt->npbtn = 0;
+}
+
 static int run_inner(struct t2k_run_opts opts, bool inside_process)
 {
     (void)inside_process;
     struct inner_runtime *rt = calloc(1, sizeof(*rt));
     if (!rt) return 1;
-    rt->ts_fd = -1;
     rt->game_pid = -1;
+    rt->mouse_fd = -1;
     rt->worker.fd = -1;
     rt->worker.pid = -1;
     rt->outputs.kbd_fd = -1;
@@ -283,10 +227,10 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         free(rt);
         return 1;
     }
+    if (opts.touch_mode >= 0) rt->cfg.touch_mode = (enum t2k_touch_mode)opts.touch_mode;
     t2k_state_init(&rt->state, &rt->cfg);
 
     bool started_worker = false, opened_outputs = false, started_overlay = false;
-    bool grabbed = false, started_thread = false;
     int rc = 1;
     char exit_reason[128] = "normal";
     int wlfd = -1;
@@ -301,6 +245,22 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
     char mouse_node[64] = "";
     int mouse_idx = wait_event_node("Touchpad Emulator", mouse_node, sizeof(mouse_node), 1500);
     T2K_INFO("worker started pid=%d mouse=%s", (int)rt->worker.pid, mouse_idx >= 0 ? mouse_node : "(not found)");
+    if (mouse_idx >= 0) {
+        /* udev sets node permissions asynchronously; retry briefly. */
+        for (int attempt = 0; attempt < 100 && rt->mouse_fd < 0; attempt++) {
+            rt->mouse_fd = open(mouse_node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (rt->mouse_fd < 0) usleep(10000);
+        }
+        if (rt->mouse_fd >= 0) {
+            int grab = 1;
+            if (ioctl(rt->mouse_fd, EVIOCGRAB, grab) < 0)
+                T2K_WARN("cannot grab worker virtual mouse %s: %s", mouse_node, strerror(errno));
+            else
+                T2K_INFO("worker virtual mouse grabbed by main (routed via pure-Wayland virtual pointer)");
+        } else {
+            T2K_WARN("cannot open worker mouse %s: %s", mouse_node, strerror(errno));
+        }
+    }
 
     /* 2. keyboard + xbox gamepad outputs */
     if (t2k_outputs_open(&rt->outputs, &rt->worker, false, err, sizeof(err)) < 0) {
@@ -315,7 +275,20 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
     T2K_INFO("output devices: keyboard=%s gamepad=%s", ki >= 0 ? kbd_node : "(not found)",
              pi >= 0 ? pad_node : "(not found)");
 
-    /* 3. read-only overlay (requires zwlr_layer_shell_v1; no fallback) */
+    /* 3. input engine bound to overlay touch callbacks (no EVIOCGRAB) */
+    t2k_input_init(&rt->input, &rt->cfg, &rt->state, &rt->outputs, &rt->worker);
+    t2k_input_set_exit_cb(&rt->input, request_exit_cb, rt);
+    struct t2k_overlay_touch_cb tcb;
+    memset(&tcb, 0, sizeof(tcb));
+    tcb.ud = rt;
+    tcb.down = ov_touch_down;
+    tcb.move = ov_touch_move;
+    tcb.up = ov_touch_up;
+    tcb.cancel = ov_touch_cancel;
+    tcb.frame = ov_touch_frame;
+    t2k_overlay_set_touch_callbacks(&rt->overlay, &tcb);
+
+    /* 4. read-only overlay; Wayland wl_touch supplies surface-local coords. */
     int ovrc = t2k_overlay_start(&rt->overlay, &rt->cfg, &rt->state);
     if (ovrc != 0) {
         T2K_ERR("overlay start failed rc=%d", ovrc);
@@ -323,66 +296,32 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         goto cleanup;
     }
     started_overlay = true;
+    if (!t2k_overlay_has_virtual_pointer(&rt->overlay))
+        T2K_WARN("compositor has no wlr virtual pointer; touchpad/pointer injection into game disabled");
+    /* keep worker coordinate bounds in sync (rotation=0; mainly diagnostics) */
+    {
+        struct te_msg cfgm = t2k_te_msg(TE_MSG_CONFIG);
+        cfgm.rotation = 0;
+        cfgm.max_x = rt->overlay.width;
+        cfgm.max_y = rt->overlay.height;
+        t2k_worker_send(&rt->worker, &cfgm);
+    }
+    /* initialize resize baseline for the input engine */
+    t2k_input_tick(&rt->input, t2k_mono_ms());
 
-    /* 4. touchscreen discovery + exclusive grab */
-    struct t2k_touchscreen_info tsi;
-    if (t2k_probe_touchscreen(&tsi, opts.test_touchscreen) < 0) {
-        T2K_ERR("touchscreen probe failed: %s", tsi.error[0] ? tsi.error : "unknown");
-        snprintf(exit_reason, sizeof(exit_reason), "touchscreen unavailable");
-        goto cleanup;
-    }
-    rt->ts_fd = open(tsi.devnode, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (rt->ts_fd < 0) {
-        T2K_ERR("open touchscreen %s failed: %s", tsi.devnode, strerror(errno));
-        snprintf(exit_reason, sizeof(exit_reason), "touchscreen open failed");
-        goto cleanup;
-    }
-    int one = 1;
-    if (ioctl(rt->ts_fd, EVIOCGRAB, one) < 0) {
-        T2K_ERR("EVIOCGRAB %s failed: %s", tsi.devnode, strerror(errno));
-        snprintf(exit_reason, sizeof(exit_reason), "touchscreen grab failed");
-        goto cleanup;
-    }
-    grabbed = true;
-    T2K_INFO("touchscreen grabbed %s protocol_b=1 x=%d..%d y=%d..%d slots=%d",
-             tsi.devnode, tsi.abs_min_x, tsi.abs_max_x, tsi.abs_min_y, tsi.abs_max_y, tsi.slot_count);
-    printf("TOUCHSCREEN_GRABBED node=%s\n", tsi.devnode);
-    fflush(stdout);
-
-    /* 5. input engine + event thread */
-    t2k_input_init(&rt->input.engine, &rt->cfg, &rt->state, &rt->outputs, &rt->worker);
-    t2k_input_set_absinfo(&rt->input.engine, tsi.abs_min_x, tsi.abs_max_x,
-                          tsi.abs_min_y, tsi.abs_max_y);
-    t2k_input_set_exit_cb(&rt->input.engine, request_exit_cb, rt);
-    t2k_input_set_notify(&rt->input.engine, input_notify, &rt->input);
-    rt->input.ts_fd = rt->ts_fd;
-    rt->input.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    rt->input.wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    rt->input.notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (rt->input.timerfd < 0 || rt->input.wake_fd < 0 || rt->input.notify_fd < 0) {
-        T2K_ERR("timerfd/eventfd creation failed: %s", strerror(errno));
-        snprintf(exit_reason, sizeof(exit_reason), "eventfd failed");
-        goto cleanup;
-    }
-    atomic_init(&rt->input.running, 1);
-    atomic_init(&rt->input.fatal, 0);
-    if (pthread_create(&rt->input.thread, NULL, input_thread_main, &rt->input) != 0) {
-        T2K_ERR("pthread_create input failed");
-        snprintf(exit_reason, sizeof(exit_reason), "input thread failed");
-        goto cleanup;
-    }
-    started_thread = true;
-
-    /* 6. launch game after devices, overlay and input grab are ready */
+    /* 5. launch game after devices and overlay are ready */
     if (opts.game_cmd && *opts.game_cmd) spawn_game(rt, opts.game_cmd);
 
-    printf("SESSION_READY backend_inside=1 overlay=%dx%d touchscreen=%s\n",
-           rt->overlay.width, rt->overlay.height, tsi.devnode);
+    printf("SESSION_READY backend_inside=1 overlay=%dx%d touch_mode=%s input=wayland_touch\n",
+           rt->overlay.width, rt->overlay.height,
+           rt->cfg.touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     fflush(stdout);
-    T2K_INFO("session ready (inputs, overlay, touchscreen grabbed)");
+    T2K_INFO("session ready (inputs, overlay, touch_mode=%s, no exclusive touchscreen grab)",
+             rt->cfg.touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     rc = 0;
+    uint64_t last_seq = rt->state.seq;
 
-    /* 7. main event loop: overlay Wayland + input notify + child exit + signals */
+    /* 6. main loop: Wayland (touch/configure) + combo timers + game/worker */
     for (;;) {
         if (g_signal) {
             snprintf(exit_reason, sizeof(exit_reason), "signal %d", (int)g_signal);
@@ -390,11 +329,6 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         }
         if (atomic_load(&rt->exit_requested)) {
             snprintf(exit_reason, sizeof(exit_reason), "%s", rt->exit_reason[0] ? rt->exit_reason : "exit requested");
-            break;
-        }
-        if (atomic_load(&rt->input.fatal)) {
-            T2K_ERR("input thread fatal: %s", rt->input.fatal_reason);
-            snprintf(exit_reason, sizeof(exit_reason), "input device error");
             break;
         }
         if (!t2k_worker_alive(&rt->worker)) {
@@ -412,6 +346,20 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                 break;
             }
         }
+        flush_pending_buttons(rt);
+        uint64_t now = t2k_mono_ms();
+        uint64_t next = t2k_input_tick(&rt->input, now);
+        int timeout = 100;
+        if (rt->npbtn > 0) {
+            uint64_t dl = rt->pbtn[0].deadline_ms;
+            int rem = dl > now ? (int)(dl - now) : 1;
+            if (rem < timeout) timeout = rem;
+        }
+        if (next > 0) {
+            uint64_t d = next > now ? next - now : 1;
+            if (d < (uint64_t)timeout) timeout = (int)d;
+            if (timeout < 1) timeout = 1;
+        }
         wlfd = t2k_overlay_prepare_poll(&rt->overlay);
         if (wlfd < 0) {
             snprintf(exit_reason, sizeof(exit_reason), "compositor disconnected");
@@ -421,10 +369,11 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         pfds[0].fd = wlfd;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
-        pfds[1].fd = rt->input.notify_fd;
+        pfds[1].fd = rt->mouse_fd;
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
-        int pr = poll(pfds, 2, 100);
+        nfds_t npfds = rt->mouse_fd >= 0 ? 2 : 1;
+        int pr = poll(pfds, npfds, timeout);
         if (pr < 0 && errno != EINTR) {
             snprintf(exit_reason, sizeof(exit_reason), "poll error");
             break;
@@ -438,16 +387,85 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
             snprintf(exit_reason, sizeof(exit_reason), "compositor disconnected");
             break;
         }
-        if (pr > 0 && (pfds[1].revents & POLLIN)) {
-            uint64_t v;
-            while (read(rt->input.notify_fd, &v, sizeof(v)) > 0) {}
+        flush_pending_buttons(rt);
+        if (pr > 0 && npfds == 2 && (pfds[1].revents & POLLIN)) {
+            struct input_event mevs[64];
+            bool vcur_dirty = false;
+            for (;;) {
+                ssize_t mn = read(rt->mouse_fd, mevs, sizeof(mevs));
+                if (mn < 0 && errno == EINTR) continue;
+                if (mn <= 0) break;
+                size_t cnt = (size_t)mn / sizeof(struct input_event);
+                for (size_t mi = 0; mi < cnt; mi++) {
+                    struct input_event *me = &mevs[mi];
+                    if (me->type == EV_REL && (me->code == REL_X || me->code == REL_Y)) {
+                        if (!rt->vcur_init) {
+                            rt->vcur_x = rt->overlay.width / 2.0;
+                            rt->vcur_y = rt->overlay.height / 2.0;
+                            rt->vcur_init = true;
+                        }
+                        if (me->code == REL_X) rt->vcur_x += me->value;
+                        else rt->vcur_y += me->value;
+                        if (rt->vcur_x < 0) rt->vcur_x = 0;
+                        if (rt->vcur_y < 0) rt->vcur_y = 0;
+                        if (rt->vcur_x > rt->overlay.width - 1) rt->vcur_x = rt->overlay.width - 1;
+                        if (rt->vcur_y > rt->overlay.height - 1) rt->vcur_y = rt->overlay.height - 1;
+                        vcur_dirty = true;
+                    } else if (me->type == EV_SYN && me->code == SYN_REPORT) {
+                        if (vcur_dirty) {
+                            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+                            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+                            vcur_dirty = false;
+                        }
+                    } else if (me->type == EV_REL && me->code == REL_WHEEL) {
+                        if (!rt->vcur_init) {
+                            rt->vcur_x = rt->overlay.width / 2.0;
+                            rt->vcur_y = rt->overlay.height / 2.0;
+                            rt->vcur_init = true;
+                        }
+                        if (vcur_dirty) {
+                            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+                            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+                            vcur_dirty = false;
+                        } else {
+                            t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+                            t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+                        }
+                        t2k_overlay_vpointer_axis(&rt->overlay, 0, -15.0 * me->value);
+                    } else if (me->type == EV_KEY &&
+                               (me->code == BTN_LEFT || me->code == BTN_RIGHT || me->code == BTN_MIDDLE)) {
+                        if (!rt->vcur_init) {
+                            rt->vcur_x = rt->overlay.width / 2.0;
+                            rt->vcur_y = rt->overlay.height / 2.0;
+                            rt->vcur_init = true;
+                        }
+                        /* Touch input hides labwc's cursor and clears pointer
+                         * focus; re-warp into the hole before every button
+                         * event so the game regains pointer focus. */
+                        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+                        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+                        vcur_dirty = false;
+                        if (rt->npbtn < 8) {
+                            rt->pbtn[rt->npbtn].button = (uint32_t)me->code;
+                            rt->pbtn[rt->npbtn].pressed = me->value != 0;
+                            rt->pbtn[rt->npbtn].deadline_ms = t2k_mono_ms() + 250;
+                            rt->npbtn++;
+                        }
+                    }
+                }
+                if ((size_t)mn < sizeof(mevs)) break;
+            }
+            if (vcur_dirty) {
+                t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+                t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+            }
+        }
+        if (rt->state.seq != last_seq) {
+            t2k_overlay_redraw(&rt->overlay);
+            last_seq = rt->state.seq;
+        } else if (t2k_overlay_has_pending(&rt->overlay)) {
             t2k_overlay_redraw(&rt->overlay);
         }
-        if (rt->overlay.closed || rt->overlay.failed) {
-            snprintf(exit_reason, sizeof(exit_reason), "overlay closed");
-            break;
-        }
-        if (t2k_overlay_has_pending(&rt->overlay)) t2k_overlay_redraw(&rt->overlay);
     }
 
 cleanup:
@@ -455,42 +473,24 @@ cleanup:
         snprintf(exit_reason, sizeof(exit_reason), "signal %d", (int)g_signal);
     T2K_INFO("cleaning up: reason=%s", exit_reason);
     atomic_store(&rt->exit_requested, 1);
-    if (started_thread) {
-        atomic_store(&rt->input.running, 0);
-        uint64_t onew = 1;
-        ssize_t n = write(rt->input.wake_fd, &onew, sizeof(onew));
-        (void)n;
-        pthread_join(rt->input.thread, NULL);
-        started_thread = false;
-    }
+    if (started_overlay) t2k_input_release_all(&rt->input);
     stop_game(rt);
-    if (grabbed && rt->ts_fd >= 0) {
+    if (rt->mouse_fd >= 0) {
         int zero = 0;
-        if (ioctl(rt->ts_fd, EVIOCGRAB, zero) < 0) {
-            T2K_WARN("EVIOCGRAB release failed: %s", strerror(errno));
-            rc = 2;
-        }
-        grabbed = false;
+        ioctl(rt->mouse_fd, EVIOCGRAB, zero);
+        close(rt->mouse_fd);
+        rt->mouse_fd = -1;
     }
-    if (rt->ts_fd >= 0) {
-        close(rt->ts_fd);
-        rt->ts_fd = -1;
-    }
-    if (started_overlay || rt->overlay.started) t2k_overlay_destroy(&rt->overlay);
-    if (started_thread || rt->input.wake_fd > 0) {
-        /* input thread exited before cleanup; release any remaining outputs */
+    if (started_overlay) t2k_overlay_destroy(&rt->overlay);
+    if (opened_outputs) {
         t2k_outputs_release_all(&rt->outputs);
+        t2k_outputs_close(&rt->outputs);
     }
-    if (opened_outputs) t2k_outputs_close(&rt->outputs);
     if (started_worker) t2k_worker_stop(&rt->worker);
-    if (rt->input.timerfd > 0) close(rt->input.timerfd);
-    if (rt->input.wake_fd > 0) close(rt->input.wake_fd);
-    if (rt->input.notify_fd > 0) close(rt->input.notify_fd);
     t2k_state_destroy(&rt->state);
     t2k_config_free(&rt->cfg);
-    bool clean = (rt->game_pid <= 0) && !grabbed && rt->ts_fd < 0 && !t2k_pid_alive(rt->worker.pid) &&
-                 rt->outputs.kbd_fd < 0 && rt->outputs.pad_fd < 0;
-    if (rc == 0) rc = 0;
+    bool clean = (rt->game_pid <= 0) && !t2k_pid_alive(rt->worker.pid) &&
+                 rt->outputs.kbd_fd < 0 && rt->outputs.pad_fd < 0 && !rt->overlay.started;
     T2K_INFO("cleanup complete clean=%d reason=%s", clean ? 1 : 0, exit_reason);
     if (clean) {
         printf("SESSION_CLEANUP_OK reason=\"%s\"\n", exit_reason);
@@ -528,9 +528,9 @@ static void build_inner_argv(const struct t2k_run_opts *opts, const char *self,
         argv[n++] = (char *)"--game";
         argv[n++] = (char *)opts->game_cmd;
     }
-    if (opts->test_touchscreen && *opts->test_touchscreen) {
-        argv[n++] = (char *)"--test-touchscreen";
-        argv[n++] = (char *)opts->test_touchscreen;
+    if (opts->touch_mode >= 0) {
+        argv[n++] = (char *)"--touch-mode";
+        argv[n++] = (char *)(opts->touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     }
     if (n < maxargs) argv[n] = NULL;
     *argc = n;
@@ -619,9 +619,9 @@ static int run_nested_gamescope(const struct t2k_run_opts *opts,
         heap_inner[hn++] = strdup("--game");
         heap_inner[hn++] = strdup(opts->game_cmd);
     }
-    if (opts->test_touchscreen && *opts->test_touchscreen) {
-        heap_inner[hn++] = strdup("--test-touchscreen");
-        heap_inner[hn++] = strdup(opts->test_touchscreen);
+    if (opts->touch_mode >= 0) {
+        heap_inner[hn++] = strdup("--touch-mode");
+        heap_inner[hn++] = strdup(opts->touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     }
     heap_inner[hn] = NULL;
     char logpath[512];
@@ -653,6 +653,7 @@ static int run_nested_gamescope(const struct t2k_run_opts *opts,
         gargv[n++] = "wayland";
         gargv[n++] = "--expose-wayland";
         gargv[n++] = "--force-windows-fullscreen";
+        gargv[n++] = "-f";
         gargv[n++] = "--default-touch-mode";
         gargv[n++] = "4";
         gargv[n++] = "-W"; gargv[n++] = sw;
@@ -729,20 +730,159 @@ static bool wayland_socket_exists(const char *dir, const char *name)
     return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
 }
 
-static int run_nested_sway(const struct t2k_run_opts *opts)
+static int list_xwayland_pids(pid_t *out, int max)
+{
+    int n = 0;
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < max) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%s/comm", de->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char buf[64] = "";
+        if (!fgets(buf, sizeof(buf), f)) { fclose(f); continue; }
+        fclose(f);
+        buf[strcspn(buf, "\r\n")] = '\0';
+        if (strcmp(buf, "Xwayland") == 0) out[n++] = (pid_t)atoi(de->d_name);
+    }
+    closedir(d);
+    return n;
+}
+
+static bool xwayland_display_from_pid(pid_t pid, char *out, size_t outlen)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    for (ssize_t i = 0; i < n; ) {
+        const char *arg = buf + i;
+        size_t alen = strlen(arg);
+        if (arg[0] == ':' && arg[1] >= '0' && arg[1] <= '9') {
+            size_t j = 1;
+            while (j < alen && arg[j] >= '0' && arg[j] <= '9') j++;
+            if (j < outlen) {
+                memcpy(out, arg, j);
+                out[j] = '\0';
+                return true;
+            }
+        }
+        i += (ssize_t)alen + 1;
+    }
+    return false;
+}
+
+static pid_t find_new_xwayland(const pid_t *before, int nbefore,
+                               char *display, size_t dlen)
+{
+    pid_t cur[64];
+    int n = list_xwayland_pids(cur, 64);
+    for (int i = 0; i < n; i++) {
+        bool known = false;
+        for (int k = 0; k < nbefore; k++)
+            if (before[k] == cur[i]) { known = true; break; }
+        if (known) continue;
+        if (xwayland_display_from_pid(cur[i], display, dlen))
+            return cur[i];
+    }
+    return -1;
+}
+
+static int run_wlr_randr_mode(const char *display, const char *mode)
+{
+    pid_t p = fork();
+    if (p < 0) return -1;
+    if (p == 0) {
+        t2k_child_setup();
+        setenv("WAYLAND_DISPLAY", display, 1);
+        unsetenv("DISPLAY");
+        execlp("wlr-randr", "wlr-randr", "--output", "WL-1",
+               "--custom-mode", mode, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    if (!t2k_wait_pid(p, &st, 1500)) return -1;
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static int run_nested_labwc(const struct t2k_run_opts *opts)
 {
     char *self = read_self_exe();
-    char conf[512], logpath[512], sockname[128] = "";
-    snprintf(conf, sizeof(conf), "%s/touch2key-sway-%d.conf", runtime_dir(), (int)getpid());
-    snprintf(logpath, sizeof(logpath), "%s/touch2key-session-sway-%d.log", runtime_dir(), (int)getpid());
-    FILE *cf = fopen(conf, "w");
-    if (!cf) {
-        T2K_ERR("cannot create sway config: %s", strerror(errno));
-        free(self);
-        return 1;
+    char confdir[512], rcpath[600], logpath[512], sockname[128] = "";
+    snprintf(confdir, sizeof(confdir), "%s/touch2key-labwc-%d", runtime_dir(), (int)getpid());
+    snprintf(rcpath, sizeof(rcpath), "%s/rc.xml", confdir);
+    snprintf(logpath, sizeof(logpath), "%s/touch2key-session-labwc-%d.log", runtime_dir(), (int)getpid());
+    unlink(logpath);
+    mkdir(confdir, 0700);
+    FILE *rf = fopen(rcpath, "w");
+    if (rf) {
+        /* Enable persistent Xwayland for Steam/Wine/Proton clients while
+         * keeping the overlay and pointer injection pure Wayland. */
+        fprintf(rf, "<?xml version=\"1.0\"?>\n"
+                    "<labwc_config>\n"
+                    "  <core><xwaylandPersistence>yes</xwaylandPersistence></core>\n"
+                    "  <windowRules>\n"
+                    "    <windowRule type=\"dialog\">\n"
+                    "      <action name=\"ToggleAlwaysOnTop\" />\n"
+                    "    </windowRule>\n"
+                    "  </windowRules>\n"
+                    "</labwc_config>\n");
+        fclose(rf);
     }
-    fprintf(cf, "output * bg #000000 solid_color\n");
-    fclose(cf);
+    int ow = 0, oh = 0;
+    struct t2k_output_info oi;
+    bool have_info = (t2k_query_output_info(NULL, &oi) == 0);
+    if (have_info) {
+        ow = oi.logical_w;
+        oh = oi.logical_h;
+    } else if (t2k_query_output_size(NULL, &ow, &oh) < 0) {
+        ow = 0;
+        oh = 0;
+    }
+    if (ow < 320 || oh < 240) {
+        ow = 1280; oh = 720;
+    }
+
+    /* Prefer native physical output resolution inside the nested compositor
+     * when the host has wp_viewporter.  A tiny LD_PRELOAD shim loaded only
+     * into labwc maps the native inner surface to the host's logical output
+     * size and converts input coordinates with floating-point ratios, so
+     * this also works for fractional host scaling. */
+    int tw = ow, th = oh;
+    bool use_shim = false;
+    char shim_path[600] = "";
+    char selfdir[512];
+    snprintf(selfdir, sizeof(selfdir), "%s", self);
+    char *slash = strrchr(selfdir, '/');
+    if (slash) *slash = '\0';
+    else snprintf(selfdir, sizeof(selfdir), ".");
+    snprintf(shim_path, sizeof(shim_path), "%s/libtouch2key-wlscale.so", selfdir);
+    bool can_shim = (have_info && oi.has_viewporter && access(shim_path, R_OK) == 0);
+    if (opts->width > 0 && opts->height > 0) {
+        if (can_shim) {
+            tw = opts->width; th = opts->height;
+            use_shim = (tw != ow || th != oh);
+        } else {
+            T2K_WARN("--resolution ignored for nested labwc: viewporter or scale shim unavailable");
+        }
+    } else if (have_info && oi.mode_w > 0 && oi.mode_h > 0 &&
+               (oi.mode_w != ow || oi.mode_h != oh)) {
+        if (can_shim) {
+            tw = oi.mode_w; th = oi.mode_h;
+            use_shim = true;
+        } else {
+            T2K_WARN("native nested mode unavailable (viewporter=%d shim=%s); using logical mode",
+                     oi.has_viewporter ? 1 : 0, shim_path);
+        }
+    }
     /* snapshot existing wayland sockets */
     char before[64][64];
     int nbefore = 0;
@@ -758,24 +898,51 @@ static int run_nested_sway(const struct t2k_run_opts *opts)
         }
         closedir(d);
     }
+    pid_t xw_before[64];
+    int nxw_before = list_xwayland_pids(xw_before, 64);
     pid_t pid = fork();
     if (pid < 0) {
-        T2K_ERR("fork sway failed: %s", strerror(errno));
+        T2K_ERR("fork labwc failed: %s", strerror(errno));
+        unlink(rcpath);
+        rmdir(confdir);
         free(self);
         return 1;
     }
     if (pid == 0) {
         t2k_child_setup();
+        prctl(PR_SET_PDEATHSIG, SIGKILL); /* no orphan wlroots window if launcher is SIGKILLed */
         setenv("WLR_BACKENDS", "wayland", 1);
-        setenv("WLR_RENDERER", "pixman", 1);
+        setenv("WLR_RENDERER", "gles2", 1);
         setenv("WLR_LIBINPUT_NO_DEVICES", "1", 1);
-        int logfd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        unsetenv("DISPLAY");
+        if (use_shim) {
+            const char *oldpre = getenv("LD_PRELOAD");
+            char pre[4096];
+            snprintf(pre, sizeof(pre), "%s%s%s", shim_path,
+                     (oldpre && *oldpre) ? ":" : "", oldpre ? oldpre : "");
+            setenv("LD_PRELOAD", pre, 1);
+            char nbuf[32];
+            snprintf(nbuf, sizeof(nbuf), "%d", ow);
+            setenv("T2K_WLSCALE_OUTER_W", nbuf, 1);
+            snprintf(nbuf, sizeof(nbuf), "%d", oh);
+            setenv("T2K_WLSCALE_OUTER_H", nbuf, 1);
+            snprintf(nbuf, sizeof(nbuf), "%d", tw);
+            setenv("T2K_WLSCALE_INNER_W", nbuf, 1);
+            snprintf(nbuf, sizeof(nbuf), "%d", th);
+            setenv("T2K_WLSCALE_INNER_H", nbuf, 1);
+        } else {
+            unsetenv("T2K_WLSCALE_OUTER_W");
+            unsetenv("T2K_WLSCALE_OUTER_H");
+            unsetenv("T2K_WLSCALE_INNER_W");
+            unsetenv("T2K_WLSCALE_INNER_H");
+        }
+        int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (logfd >= 0) {
             dup2(logfd, STDOUT_FILENO);
             dup2(logfd, STDERR_FILENO);
             close(logfd);
         }
-        execlp("sway", "sway", "-c", conf, (char *)NULL);
+        execlp("labwc", "labwc", "-C", confdir, (char *)NULL);
         _exit(127);
     }
     for (int i = 0; i < 200 && !sockname[0]; i++) {
@@ -797,13 +964,48 @@ static int run_nested_sway(const struct t2k_run_opts *opts)
         if (!sockname[0]) usleep(25000);
     }
     if (!sockname[0]) {
-        T2K_ERR("nested sway did not create an inner Wayland socket (log=%s)", logpath);
+        T2K_ERR("nested labwc did not create an inner Wayland socket (log=%s)", logpath);
         terminate_child_tree(pid);
-        unlink(conf);
+        unlink(rcpath);
+        rmdir(confdir);
         free(self);
         return 1;
     }
-    T2K_INFO("nested sway started pid=%d inner_display=%s log=%s", (int)pid, sockname, logpath);
+    /* Resize the nested wlroots output to the outer logical size so overlay
+     * surface coordinates cover the full tablet screen.  Retry briefly while
+     * labwc creates its default output. */
+    char mode[32];
+    snprintf(mode, sizeof(mode), "%dx%d", tw, th);
+    /* Give labwc a moment to finish its own initial output setup; configuring
+     * a custom mode too early can be reset by the remaining startup work. */
+    usleep(250000);
+    bool mode_ok = false;
+    for (int i = 0; i < 30; i++) {
+        if (run_wlr_randr_mode(sockname, mode) == 0) {
+            usleep(150000);
+            int iw = 0, ih = 0;
+            if (t2k_query_output_size(sockname, &iw, &ih) == 0 && iw == tw && ih == th) {
+                mode_ok = true;
+                break;
+            }
+        }
+        usleep(100000);
+    }
+    if (!mode_ok)
+        T2K_WARN("nested labwc could not set output mode %s", mode);
+    char xdisplay[16] = "";
+    pid_t xw_pid = -1;
+    for (int i = 0; i < 100 && !xdisplay[0]; i++) {
+        xw_pid = find_new_xwayland(xw_before, nxw_before, xdisplay, sizeof(xdisplay));
+        if (!xdisplay[0]) usleep(20000);
+    }
+    if (!xdisplay[0]) xw_pid = -1;
+    T2K_INFO("nested labwc started pid=%d inner_display=%s x_display=%s mode=%dx%d ok=%d log=%s",
+             (int)pid, sockname, xdisplay[0] ? xdisplay : "(none)", tw, th, mode_ok ? 1 : 0, logpath);
+    if (use_shim) {
+        T2K_INFO("nested native scale shim active outer_logical=%dx%d inner_mode=%dx%d sx=%.6f sy=%.6f",
+                 ow, oh, tw, th, (double)tw / (double)ow, (double)th / (double)oh);
+    }
     char *iargv[20];
     int iargc = 0;
     build_inner_argv(opts, self, iargv, &iargc, 20);
@@ -811,14 +1013,24 @@ static int run_nested_sway(const struct t2k_run_opts *opts)
     if (inner < 0) {
         T2K_ERR("fork inner failed: %s", strerror(errno));
         terminate_child_tree(pid);
-        unlink(conf);
+        if (xw_pid > 0) kill(xw_pid, SIGTERM);
+        unlink(rcpath);
+        rmdir(confdir);
         free(self);
         return 1;
     }
     if (inner == 0) {
         t2k_child_setup();
         setenv("WAYLAND_DISPLAY", sockname, 1);
-        unsetenv("DISPLAY");
+        if (xdisplay[0]) setenv("DISPLAY", xdisplay, 1);
+        else unsetenv("DISPLAY");
+        if (use_shim) {
+            char cscale[32];
+            snprintf(cscale, sizeof(cscale), "%.6f", (double)tw / (double)ow);
+            setenv("T2K_CURSOR_SCALE", cscale, 1);
+        } else {
+            unsetenv("T2K_CURSOR_SCALE");
+        }
         int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (logfd >= 0) {
             dup2(logfd, STDOUT_FILENO);
@@ -832,14 +1044,11 @@ static int run_nested_sway(const struct t2k_run_opts *opts)
     for (;;) {
         if (g_signal) {
             terminate_child_tree(inner);
-            terminate_child_tree(pid);
-            unlink(conf);
-            free(self);
-            return 0;
+            break;
         }
         int ist = 0;
-        pid_t r = waitpid(inner, &ist, WNOHANG);
-        if (r == inner) {
+        pid_t ri = waitpid(inner, &ist, WNOHANG);
+        if (ri == inner) {
             st = ist;
             break;
         }
@@ -853,7 +1062,15 @@ static int run_nested_sway(const struct t2k_run_opts *opts)
     }
     t2k_kill_descendants(inner, SIGTERM);
     terminate_child_tree(pid);
-    unlink(conf);
+    if (xw_pid > 0) kill(xw_pid, SIGTERM);
+    unlink(rcpath);
+    rmdir(confdir);
+    /* remove our nested Wayland socket/lock if left behind */
+    char tmppath[512];
+    snprintf(tmppath, sizeof(tmppath), "%s/%s", rdir, sockname);
+    unlink(tmppath);
+    snprintf(tmppath, sizeof(tmppath), "%s/%s.lock", rdir, sockname);
+    unlink(tmppath);
     free(self);
     if (WIFEXITED(st)) return WEXITSTATUS(st);
     return 1;
@@ -870,6 +1087,8 @@ int t2k_session_run(const struct t2k_run_opts *opts)
         T2K_ERR("config error: %s", err);
         return 1;
     }
+    enum t2k_touch_mode mode = opts->touch_mode >= 0 ? (enum t2k_touch_mode)opts->touch_mode : cfg.touch_mode;
+    T2K_INFO("touch_mode=%s", mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     t2k_config_free(&cfg);
     struct t2k_probe_result pr;
     t2k_probe_all(&pr, opts->test_touchscreen);
@@ -890,8 +1109,8 @@ int t2k_session_run(const struct t2k_run_opts *opts)
     }
     if (backend == T2K_BACKEND_NESTED_GAMESCOPE)
         return run_nested_gamescope(opts, &pr);
-    if (backend == T2K_BACKEND_NESTED_SWAY)
-        return run_nested_sway(opts);
+    if (backend == T2K_BACKEND_NESTED_LABWC)
+        return run_nested_labwc(opts);
     return 4;
 }
 
@@ -918,13 +1137,14 @@ int t2k_cmd_probe(const char *test_touchscreen)
     printf("gamescope.installed=%d\n", pr.gamescope_installed ? 1 : 0);
     printf("gamescope.version=%s\n", pr.gamescope_version);
     printf("gamescope.meets_min_3_17=%d\n", pr.gamescope_meets_min ? 1 : 0);
-    printf("sway.installed=%d\n", pr.sway_installed ? 1 : 0);
-    printf("sway.version=%s\n", pr.sway_version);
+    printf("labwc.installed=%d\n", pr.labwc_installed ? 1 : 0);
+    printf("labwc.version=%s\n", pr.labwc_version);
     printf("output.logical=%dx%d\n", pr.outer_w, pr.outer_h);
     printf("backend.auto=%s\n", t2k_backend_name(sel));
     if (reason[0]) printf("backend.reason=%s\n", reason);
-    bool core_ok = pr.ts.found && pr.ts.accessible && pr.ts.protocol_b &&
-                   pr.uinput_available && sel != T2K_BACKEND_UNAVAILABLE;
+    /* The overlay uses Wayland wl_touch inside the overlay surface (no evdev grab), so
+     * a readable physical touchscreen is diagnostics only, not a prerequisite. */
+    bool core_ok = pr.uinput_available && sel != T2K_BACKEND_UNAVAILABLE;
     printf("probe.result=%s\n", core_ok ? "ok" : "incomplete");
     fflush(stdout);
     return core_ok ? 0 : 1;
@@ -941,6 +1161,7 @@ int t2k_cmd_validate(const char *config_path)
     printf("layout.name=%s\n", cfg.name);
     printf("layout.version=%d\n", cfg.version);
     printf("layout.hint_skin=%s\n", cfg.hint_skin);
+    printf("layout.touch_mode=%s\n", cfg.touch_mode == T2K_TOUCHSCREEN ? "touchscreen" : "touchpad");
     printf("layout.controllers=%d\n", cfg.n_controllers);
     printf("layout.orientations=%d\n", cfg.n_orientations);
     for (int oi = 0; oi < cfg.n_orientations; oi++) {
