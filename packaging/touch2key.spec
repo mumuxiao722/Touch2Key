@@ -17,6 +17,8 @@ BuildRequires:  pkgconfig(wayland-client)
 BuildRequires:  pkgconfig(wayland-scanner)
 BuildRequires:  pkgconfig(libudev)
 BuildRequires:  pkgconfig(libinput)
+BuildRequires:  pango
+BuildRequires:  cairo
 
 Requires:       python3
 Requires:       python3-gobject

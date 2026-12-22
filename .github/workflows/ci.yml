@@ -100,7 +100,7 @@ jobs:
             bash -euxo pipefail -c '
               dnf -y install \
                 rpm-build gcc make autoconf automake pkgconf-pkg-config \
-                wayland-devel systemd-devel libinput-devel
+                wayland-devel systemd-devel libinput-devel pango cairo
               rpmbuild --define "_topdir /workspace/rpmbuild" \
                 -ba /workspace/rpmbuild/SPECS/touch2key.spec
               mkdir -p /workspace/dist
