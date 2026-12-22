@@ -50,7 +50,7 @@ def run():
         # Replacing a file must release a latched output before its old
         # control table is retired. Invalid revisions must never cancel it.
         check(s, "latch before live edit", tap(.36, .35), "R")
-        path = s.dir / "layout.json"
+        path = s.cfg
         cfg = json.loads(path.read_text())
 
         def wait_for_log(start, token):

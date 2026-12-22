@@ -29,12 +29,11 @@ static void usage(FILE *out)
         "touch2key - Linux Wayland touch layout input system\n"
         "usage:\n"
         "  touch2key probe [--test-touchscreen DEV]\n"
-        "  touch2key validate\n"
+        "  touch2key validate [LAYOUT.json]\n"
         "  touch2key edit [LAYOUT.json]\n"
         "  touch2key run [--launch \"CMD\"]\n"
-        "                 [--backend auto|native_layer_shell|sway" T2K_NESTED_BACKEND_OPT "]\n"
+        "                 [--backend auto|native_layer_shell" T2K_NESTED_BACKEND_OPT "]\n"
         "                 [--resolution WxH]\n"
-        "                 [--compositor-cursor] [--wayland-pointer]\n"
         "  touch2key --version\n"
         "\n"
         "The layout is a versioned JSON file (v1) with orientation-specific layers and controls.\n"
@@ -43,11 +42,7 @@ static void usage(FILE *out)
 
 static const char *resolve_default_config(void)
 {
-    const char *envcfg = getenv("TOUCH2KEY_CONFIG");
-    if (envcfg && *envcfg) return envcfg;
-    const char *user = t2k_user_layout(false);
-    if (user && access(user, R_OK) == 0) return user;
-    user = t2k_template_target("default.json", false);
+    const char *user = t2k_template_target("default.json", false);
     if (user && access(user, R_OK) == 0) return user;
     if (access("layouts/default.json", R_OK) == 0) return "layouts/default.json";
     if (access(T2K_DEFAULT_CONFIG_PATH, R_OK) == 0) return T2K_DEFAULT_CONFIG_PATH;
@@ -86,13 +81,13 @@ int main(int argc, char **argv)
         return t2k_editor_exec(path, target, false, false);
     }
     if (strcmp(cmd, "validate") == 0) {
-        if (argc > 2) {
-            T2K_ERR("validate: unknown argument '%s'", argv[2]);
+        if (argc > 3) {
+            T2K_ERR("validate: too many arguments");
             return 2;
         }
-        const char *cfg = resolve_default_config();
+        const char *cfg = argc == 3 ? argv[2] : resolve_default_config();
         if (!cfg) {
-            T2K_ERR("validate: no layout found (set TOUCH2KEY_CONFIG or install default layout)");
+            T2K_ERR("validate: no layout found (install the default layout or create one in the editor)");
             return 2;
         }
         return t2k_cmd_validate(cfg);
@@ -108,17 +103,13 @@ int main(int argc, char **argv)
                 opts.launch_cmd = argv[++i];
             } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
                 if (t2k_parse_backend(argv[++i], &opts.backend) < 0) {
-                    T2K_ERR("run: unknown backend (use auto|native_layer_shell|sway" T2K_NESTED_BACKEND_OPT ")");
+                    T2K_ERR("run: unknown backend (use auto|native_layer_shell" T2K_NESTED_BACKEND_OPT ")");
                     return 2;
                 }
             } else if (strcmp(argv[i], "--resolution") == 0 && i + 1 < argc) {
                 res = argv[++i];
             } else if (strcmp(argv[i], "--inside") == 0) {
                 opts.inside = true;
-            } else if (strcmp(argv[i], "--compositor-cursor") == 0) {
-                opts.use_compositor_cursor = true;
-            } else if (strcmp(argv[i], "--wayland-pointer") == 0) {
-                opts.wayland_pointer = true;
             } else if (strcmp(argv[i], "--test-touchscreen") == 0 && i + 1 < argc) {
                 opts.test_touchscreen = argv[++i];
             } else {
@@ -134,7 +125,7 @@ int main(int argc, char **argv)
         }
         opts.config_path = resolve_default_config();
         if (!opts.config_path) {
-            T2K_ERR("run: no layout found (set TOUCH2KEY_CONFIG or install default layout)");
+            T2K_ERR("run: no layout found (install the default layout or create one in the editor)");
             return 2;
         }
         return t2k_session_run(&opts);

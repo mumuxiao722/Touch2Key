@@ -15,8 +15,7 @@ struct t2k_run_opts {
     int touch_mode;             /* -1 = config default, else enum t2k_touch_mode */
     bool inside;                /* internal: already inside target compositor */
     bool defer_vpointer_on_touch; /* Sway native touchscreen: flush clicks after touch up */
-    bool use_compositor_cursor; /* native layer-shell: let compositor/game own single cursor */
-    bool wayland_pointer;        /* force the pure-Wayland pointer path */
+    bool use_compositor_cursor; /* internal: native layer-shell compositor cursor mode */
     bool native_layer_shell;    /* native layer-shell: probe actual cursor via overlay pointer events */
     bool sway_touch_passthrough; /* Sway touchscreen: forward empty touches via virtual touchscreen */
     bool sway_seat_isolated;    /* native Sway: temporary persistent seat is active */

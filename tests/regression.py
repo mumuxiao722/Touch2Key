@@ -40,6 +40,15 @@ GAMEPAD_EVENT_FMT = "@llHHi"
 GAMEPAD_EVENT_SIZE = struct.calcsize(GAMEPAD_EVENT_FMT)
 
 
+def default_template_target(config_home):
+    value = 14695981039346656037
+    for byte in os.fsencode("default.json"):
+        value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+    path = Path(config_home) / "touch2key" / f"{value:016x}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
 
@@ -243,6 +252,7 @@ class Session:
         self.flat = flat
         self.native = (compositor == "native")
         self.dir = Path(tempfile.mkdtemp(prefix=f"t2k-reg-{mode}-{backend}-"))
+        self.config_home = self.dir / "config"
         self.event_log = self.dir / "probe.log"
         self.outer_log = self.dir / "outer.log"
         self.runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR",
@@ -274,15 +284,20 @@ class Session:
             env["DISPLAY"] = ":0"
         return env
 
+    def config_target(self):
+        return default_template_target(self.config_home)
+
     def make_config(self):
         data = json.loads((self.root / DEFAULT_LAYOUT).read_text())
         data["touch_mode"] = self.mode
-        cfg = self.dir / "layout.json"
+        cfg = self.config_target()
         cfg.write_text(json.dumps(data, indent=2))
+        self.cfg = cfg
         return cfg
 
     def start(self):
         cfg = self.make_config()
+        self.cfg = cfg
         probe = self.root / ("hover_probe_x11" if self.backend == "x11" else "hover_probe")
         if not probe.exists():
             raise RegressionFailure(f"missing probe binary: {probe}")
@@ -307,7 +322,7 @@ class Session:
         launch = " ".join(shlex_quote(a) for a in args)
         launch += f" > {shlex_quote(str(self.event_log))} 2>&1; echo PROBE_EXITED rc=$?; sleep 86400"
         env = self.base_env()
-        env["TOUCH2KEY_CONFIG"] = str(cfg)
+        env["XDG_CONFIG_HOME"] = str(self.config_home)
         # Create the synthetic mouse before the session and park the outer
         # pointer at the right edge, vertically centered. This deliberately
         # exercises the real-world case where the outer compositor clamps its

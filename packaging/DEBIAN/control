@@ -1,0 +1,27 @@
+Package: touch2key
+Version: @VERSION@
+Architecture: @ARCH@
+Section: utils
+Priority: optional
+Maintainer: mumuxiao722 <zy349931@163.com>
+Depends: libc6,
+         libgtk-4-1,
+         libpango-1.0-0,
+         libcairo2,
+         libwayland-client0,
+         libudev1,
+         libinput10,
+         python3,
+         python3-gi,
+         python3-gi-cairo,
+         python3-cairo,
+         gir1.2-gtk-4.0,
+         gir1.2-pango-1.0
+Recommends: labwc, polkitd | policykit-1
+Homepage: https://github.com/mumuxiao722/touch2key
+Description: touchscreen input overlay for Wayland
+ Touch2Key turns a touchscreen into keyboard, mouse and virtual gamepad
+ controls on Linux Wayland sessions. It includes a GTK4 layout editor,
+ on-screen touch modes, multi-language UI, Xbox 360 uinput and USB/IP
+ virtual controllers, and a nested labwc fallback backend for compositors
+ without wlr-layer-shell support.

@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from regression import Session, DEFAULT_LAYOUT
+from regression import Session, DEFAULT_LAYOUT, default_template_target
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,8 +36,9 @@ class OptionsSession(Session):
                     c["visible_when"] = "camera"
                 if c["id"] == "mouse_primary":
                     c["visible_when"] = "gui"
-        path = self.dir / "layout.json"
+        path = default_template_target(self.config_home)
         path.write_text(json.dumps(layout))
+        self.cfg = path
         return path
 
 

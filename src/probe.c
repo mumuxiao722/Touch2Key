@@ -564,22 +564,6 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
         }
         return T2K_BACKEND_UNAVAILABLE;
     }
-    if (requested == T2K_BACKEND_SWAY) {
-        if (!native_ready(r)) {
-            if (reason) {
-                if (!r->layer_shell_available || !r->layer_shell_has_required)
-                    snprintf(reason, reason_len, "sway backend requires zwlr_layer_shell_v1: %s", r->layer_shell_detail);
-                else
-                    snprintf(reason, reason_len, "sway backend requires zwlr_virtual_pointer_manager_v1");
-            }
-            return T2K_BACKEND_UNAVAILABLE;
-        }
-        if (!r->sway_available) {
-            if (reason) snprintf(reason, reason_len, "sway backend unavailable: Sway IPC socket not found");
-            return T2K_BACKEND_UNAVAILABLE;
-        }
-        return T2K_BACKEND_SWAY;
-    }
     if (requested == T2K_BACKEND_NESTED_LABWC) {
 #ifdef T2K_ENABLE_NESTED_LABWC
         if (!r->labwc_installed) {
@@ -600,7 +584,6 @@ const char *t2k_backend_name(enum t2k_backend b)
 {
     switch (b) {
     case T2K_BACKEND_NATIVE: return "native_layer_shell";
-    case T2K_BACKEND_SWAY: return "sway";
     case T2K_BACKEND_NESTED_LABWC: return "nested_labwc";
     case T2K_BACKEND_AUTO: return "auto";
     default: return "unavailable";
@@ -611,7 +594,6 @@ int t2k_parse_backend(const char *name, enum t2k_backend *out)
 {
     if (!name || strcmp(name, "auto") == 0) { *out = T2K_BACKEND_AUTO; return 0; }
     if (strcmp(name, "native_layer_shell") == 0 || strcmp(name, "native") == 0) { *out = T2K_BACKEND_NATIVE; return 0; }
-    if (strcmp(name, "sway") == 0) { *out = T2K_BACKEND_SWAY; return 0; }
     if (strcmp(name, "nested_labwc") == 0) { *out = T2K_BACKEND_NESTED_LABWC; return 0; }
     return -1;
 }

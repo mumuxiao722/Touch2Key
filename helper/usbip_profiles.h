@@ -2,8 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-only
  *
  * Device descriptors and report layout are based on the input-only
- * personas verified in touch2key (MIT-licensed GKMD fork, see
- * third_party/usbip-server/LICENSE and LICENSE.GPL-2.0).
+ * personas from the MIT-licensed GKMD fork (https://github.com/4zyz4/GKMD,
+ * derived from https://github.com/hifihedgehog/HIDMaestro v1.5.1).
+ * See helper/LICENSE.GKMD and README.md ("Third-party projects and licenses").
  */
 #ifndef T2K_USBIP_PROFILES_H
 #define T2K_USBIP_PROFILES_H

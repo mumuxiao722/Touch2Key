@@ -34,6 +34,15 @@ GAMEPAD_EVENT_SIZE = struct.calcsize(GAMEPAD_EVENT_FMT)
 DEFAULT_LAYOUT = ROOT / "tests" / "input-targets.json"
 
 
+def default_template_target(config_home):
+    value = 14695981039346656037
+    for byte in os.fsencode("default.json"):
+        value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+    path = Path(config_home) / "touch2key" / f"{value:016x}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 class TestFailure(AssertionError):
     pass
 
@@ -229,7 +238,8 @@ class Session:
         layout["touch_mode"] = mode
         if layout_extra:
             layout.update(layout_extra)
-        self.cfg = self.dir / "layout.json"
+        self.config_home = self.dir / "config"
+        self.cfg = default_template_target(self.config_home)
         self.cfg.write_text(json.dumps(layout))
         self.outer_log = self.dir / "outer.log"
         self.touches = []
@@ -238,7 +248,7 @@ class Session:
         self.gp_x = self.gp_y = 0
         self.proc = None
         self.outer_fp = None
-        self.env["TOUCH2KEY_CONFIG"] = str(self.cfg)
+        self.env["XDG_CONFIG_HOME"] = str(self.config_home)
         self.pre_event_nodes = set(str(p) for p in
                                    Path("/sys/class/input").glob("event*"))
         for name in touches:

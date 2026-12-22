@@ -1724,8 +1724,6 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
     rt->launches_game = opts.launch_cmd && *opts.launch_cmd;
     set_exit_labels(&rt->cfg, rt->launches_game);
     if (opts.touch_mode >= 0) rt->cfg.touch_mode = (enum t2k_touch_mode)opts.touch_mode;
-    if (opts.wayland_pointer)
-        T2K_INFO("Wayland pointer path active (--wayland-pointer)");
     t2k_state_init(&rt->state, &rt->cfg);
     t2k_haptic_init(rt->cfg.vibration);
     if (t2k_config_pad_count(&rt->cfg) > 1)
@@ -2984,10 +2982,6 @@ static void build_inner_argv(const struct t2k_run_opts *opts, const char *self,
         argv[n++] = (char *)"--launch";
         argv[n++] = (char *)opts->launch_cmd;
     }
-    if (opts->use_compositor_cursor)
-        argv[n++] = (char *)"--compositor-cursor";
-    if (opts->wayland_pointer)
-        argv[n++] = (char *)"--wayland-pointer";
     if (n < maxargs) argv[n] = NULL;
     *argc = n;
 }
@@ -3553,8 +3547,6 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
         if (xdisplay[0]) setenv("DISPLAY", xdisplay, 1);
         else unsetenv("DISPLAY");
         setenv("T2K_FOCUS_FILE", focuspath, 1);
-        if (opts->config_path && *opts->config_path)
-            setenv("TOUCH2KEY_CONFIG", opts->config_path, 1);
         if (have_ibus_addr)
             setenv("IBUS_ADDRESS", ibus_addr, 1);
         if (have_shim) {
@@ -3747,7 +3739,7 @@ int t2k_session_run(const struct t2k_run_opts *opts)
     T2K_INFO("selected backend=%s (requested=%s)", t2k_backend_name(backend), t2k_backend_name(opts->backend));
     printf("BACKEND=%s\n", t2k_backend_name(backend));
     fflush(stdout);
-    if (backend == T2K_BACKEND_NATIVE || backend == T2K_BACKEND_SWAY) {
+    if (backend == T2K_BACKEND_NATIVE) {
         if (opts->width > 0 || opts->height > 0)
             T2K_WARN("native layer-shell: --resolution belongs to the compositor/game; overlay uses native pixel canvas %dx%d",
                      pr.outer_mode_w, pr.outer_mode_h);
@@ -3791,8 +3783,6 @@ int t2k_session_run(const struct t2k_run_opts *opts)
     if (backend == T2K_BACKEND_NESTED_LABWC) {
         struct t2k_run_opts nested = *opts;
         nested.touch_mode = (int)mode;
-        if (nested.wayland_pointer)
-            nested.use_compositor_cursor = false;
         char *chosen_app = NULL;
         if (!nested.launch_cmd || !*nested.launch_cmd) {
             char chooser_err[256] = "";

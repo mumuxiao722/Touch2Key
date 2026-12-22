@@ -1480,15 +1480,11 @@ static void test_backend_selection(void)
           "auto selects native when layer-shell and virtual pointer are available");
     CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
           "explicit native accepted with virtual pointer");
-    CHECK(t2k_select_backend(T2K_BACKEND_SWAY, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
-          "explicit sway rejected without a Sway IPC socket");
 
-    /* Running under Sway: Sway is an explicit opt-in backend, not the default. */
+    /* Running under Sway uses native layer-shell; there is no separate Sway backend. */
     pr.sway_available = true;
     CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
-          "auto keeps the default native backend on Sway unless sway is requested");
-    CHECK(t2k_select_backend(T2K_BACKEND_SWAY, &pr, reason, sizeof(reason)) == T2K_BACKEND_SWAY,
-          "explicit sway accepted on Sway");
+          "auto selects native on Sway");
     CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
           "explicit native accepted on Sway");
 
@@ -1542,6 +1538,8 @@ static void test_backend_selection(void)
 #endif
 
     enum t2k_backend removed = T2K_BACKEND_AUTO;
+    CHECK(t2k_parse_backend("sway", &removed) < 0,
+          "separate sway backend is rejected; Sway uses native_layer_shell");
     CHECK(t2k_parse_backend("nested_sway", &removed) < 0,
           "removed nested_sway backend is rejected");
 }

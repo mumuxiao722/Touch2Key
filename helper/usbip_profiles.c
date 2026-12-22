@@ -1,8 +1,10 @@
 /* Input-only USBIP gamepad profiles for touch2key.
  * SPDX-License-Identifier: GPL-3.0-only
  *
- * Device descriptors/report formats are based on the input-only personas
- * verified on the target (originally from the MIT-licensed GKMD fork).
+ * Device descriptors and report formats are based on the input-only
+ * personas from the MIT-licensed GKMD fork (https://github.com/4zyz4/GKMD,
+ * derived from https://github.com/hifihedgehog/HIDMaestro v1.5.1).
+ * See helper/LICENSE.GKMD and README.md ("Third-party projects and licenses").
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

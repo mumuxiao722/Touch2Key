@@ -1,4 +1,10 @@
-/* Sony HID feature-report response tables (from the touch2key input-only GKMD fork, MIT). */
+/* Sony HID feature-report response tables.
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * From the MIT-licensed GKMD fork (https://github.com/4zyz4/GKMD),
+ * derived from https://github.com/hifihedgehog/HIDMaestro v1.5.1.
+ * See helper/LICENSE.GKMD and README.md ("Third-party projects and licenses").
+ */
 #ifndef T2K_SONY_FEATURES_H
 #define T2K_SONY_FEATURES_H
 #include <stdint.h>

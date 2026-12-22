@@ -21,7 +21,6 @@ struct t2k_touchscreen_info {
 enum t2k_backend {
     T2K_BACKEND_AUTO = 0,
     T2K_BACKEND_NATIVE,
-    T2K_BACKEND_SWAY,
     T2K_BACKEND_NESTED_LABWC,
     T2K_BACKEND_UNAVAILABLE
 };

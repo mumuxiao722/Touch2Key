@@ -1,5 +1,5 @@
 AC_PREREQ([2.69])
-AC_INIT([touch2key], [0.2.0], [], [touch2key])
+AC_INIT([touch2key], [0.1.0], [], [touch2key])
 AC_CONFIG_SRCDIR([src/main.c])
 AC_CONFIG_HEADERS([t2k-config.h])
 AM_INIT_AUTOMAKE([foreign subdir-objects -Wall])

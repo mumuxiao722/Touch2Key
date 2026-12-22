@@ -355,12 +355,9 @@ def _resolve_binary(path):
 def _validate_file(path, binary):
     if not binary:
         return False, tr('找不到可执行的 touch2key，无法校验布局。')
-    env = os.environ.copy()
-    env["TOUCH2KEY_CONFIG"] = path
     try:
         proc = subprocess.run(
-            [binary, "validate"],
-            env=env,
+            [binary, "validate", path],
             capture_output=True,
             text=True,
             timeout=20,

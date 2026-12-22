@@ -18,10 +18,10 @@
 #define T2K_DEFAULT_CONFIG_PATH "/usr/local/share/touch2key/layouts/default.json"
 #endif
 
-const char *t2k_user_layout(bool create)
+static const char *user_config_dir(bool create)
 {
-    static char file[PATH_MAX];
-    char base[PATH_MAX], dir[PATH_MAX];
+    static char dir[PATH_MAX];
+    char base[PATH_MAX];
     const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
     if (xdg && *xdg == '/') {
         if (snprintf(base, sizeof(base), "%s", xdg) >= (int)sizeof(base)) return NULL;
@@ -33,24 +33,21 @@ const char *t2k_user_layout(bool create)
         if (mkdir(base, 0700) && errno != EEXIST) return NULL;
         if (mkdir(dir, 0700) && errno != EEXIST) return NULL;
     }
-    if (snprintf(file, sizeof(file), "%s/layout.json", dir) >= (int)sizeof(file)) return NULL;
-    return file;
+    return dir;
 }
 
-/* Stable, separate writable targets for the shipped layouts. Keep the
- * legacy layout.json as the launch default when it already exists. */
+/* Stable, separate writable targets for the shipped layouts. */
 const char *t2k_template_target(const char *base, bool create)
 {
-    const char *user = t2k_user_layout(create);
-    if (!user) return NULL;
+    const char *dir = user_config_dir(create);
+    if (!dir) return NULL;
     static char copy[PATH_MAX];
-    int len = (int)(strrchr(user, '/') - user);
     /* FNV-1a of the basename, independent of install directory or label.
      * Also used by template_copy() in the menu. */
     uint64_t id = UINT64_C(14695981039346656037);
     for (const unsigned char *p = (const unsigned char *)base; *p; ++p)
         id = (id ^ *p) * UINT64_C(1099511628211);
-    if (snprintf(copy, sizeof(copy), "%.*s/%016llx.json", len, user,
+    if (snprintf(copy, sizeof(copy), "%s/%016llx.json", dir,
                  (unsigned long long)id) >= (int)sizeof(copy)) return NULL;
     return copy;
 }

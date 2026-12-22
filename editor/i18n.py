@@ -1,10 +1,9 @@
 """Small JSON-backed localization layer for the GTK4 editor and quick menu.
 
 Language selection order:
-1. ``TOUCH2KEY_LANG`` environment override (e.g. ``en_US`` or ``auto``).
-2. Saved manual preference in ``$XDG_CONFIG_HOME/touch2key/settings.json``.
-3. System locale (``LC_ALL`` / ``LC_MESSAGES`` / ``LANGUAGE`` / ``LANG``).
-4. Simplified Chinese fallback.
+1. Saved manual preference in ``$XDG_CONFIG_HOME/touch2key/settings.json``.
+2. System locale (``LC_ALL`` / ``LC_MESSAGES`` / ``LANGUAGE`` / ``LANG``).
+3. Simplified Chinese fallback.
 """
 from __future__ import annotations
 
@@ -164,16 +163,6 @@ def detect_locale() -> str:
 
 
 def resolve_locale() -> str:
-    override = os.environ.get("TOUCH2KEY_LANG", "").strip()
-    if override:
-        if override.lower() == "auto":
-            pref = get_language_preference()
-            if pref != "auto":
-                return pref
-            return _system_locale() or "zh_CN"
-        loc = _normalize_locale(override)
-        if loc:
-            return loc
     pref = get_language_preference()
     if pref != "auto":
         return pref

@@ -1,4 +1,5 @@
 build/
+/dist/
 /Makefile
 /Makefile.in
 /configure

@@ -1,10 +1,10 @@
 %global debug_package %{nil}
 
 Name:           touch2key
-Version:        0.2.0
+Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Touchscreen input overlay for Wayland
-
+URL:            https://github.com/mumuxiao722/touch2key
 License:        GPL-3.0-only AND GPL-2.0-or-later AND MIT
 Source0:        %{name}-%{version}.tar.gz
 
@@ -66,5 +66,5 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 %license %{_licensedir}/%{name}/LICENSE.usbip-server
 
 %changelog
-* Tue Dec 22 2026 touch2key maintainers <noreply@example.invalid> - 0.2.0-1
-- Initial package for Fedora 45 test device
+* Tue Dec 22 2026 touch2key maintainers <noreply@example.invalid> - 0.1.0-1
+- Initial release
