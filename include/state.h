@@ -15,7 +15,6 @@ struct t2k_ctl_rt {
     int canceled_count;
     bool joy_active;
     bool dpad_active;
-    double base_nx, base_ny;
     double knob_dx, knob_dy;
     int dir_x, dir_y;
     int tp_count;
@@ -32,9 +31,13 @@ struct t2k_orient_rt {
 struct t2k_state {
     pthread_mutex_t lock;
     int screen_w, screen_h;
+    bool camera;
     int orient_idx;       /* config orientation index, -1 if none */
     int current_layer[2]; /* active layer index per config orientation */
     struct t2k_orient_rt orients[2];
+    /* Session UI lives outside the layout and its control limits. */
+    struct t2k_control menu;
+    bool menu_moved, controls_hidden;
     uint64_t seq;         /* incremented on any visual change */
     uint64_t resize_seq;  /* incremented on screen size/orientation change */
 };
@@ -49,7 +52,6 @@ struct t2k_snap_ctl {
     int canceled_count;
     bool joy_active;
     bool dpad_active;
-    double base_nx, base_ny;
     double knob_dx, knob_dy;
     int dir_x, dir_y;
     int tp_count;
@@ -62,13 +64,17 @@ struct t2k_snap {
     int n_controls;
     bool layer_visible[T2K_MAX_LAYERS];
     struct t2k_snap_ctl ctls[T2K_MAX_CONTROLS];
+    struct t2k_snap_ctl menu;
+    bool controls_hidden;
 };
 
 void t2k_state_init(struct t2k_state *st, const struct t2k_config *cfg);
+void t2k_state_move_menu(struct t2k_state *st, double x, double y);
 void t2k_state_destroy(struct t2k_state *st);
 void t2k_ctl_rect(const struct t2k_control *c, int w, int h,
                   double *rx, double *ry, double *rw, double *rh);
-bool t2k_layer_visible(const struct t2k_orientation *o, int layer_idx, int current_layer);
+bool t2k_control_visible(const struct t2k_control *ctl, bool camera);
+bool t2k_layer_visible(const struct t2k_orientation *o, int layer_idx, int current_layer, bool camera);
 int t2k_rt_find_ctl(const struct t2k_orientation *o, const struct t2k_orient_rt *rt,
                     int layer_idx, int local_idx, int *out_rt_idx);
 int t2k_initial_layer(const struct t2k_orientation *o);

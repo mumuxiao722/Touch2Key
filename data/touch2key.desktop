@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Touch2Key
+Comment=Wayland 触控覆盖层
+Comment[zh_CN]=Wayland 触控覆盖层
+Comment[zh_TW]=Wayland 觸控覆蓋層
+Comment[ja_JP]=Wayland 向けタッチ操作オーバーレイ
+Comment[ko_KR]=Wayland용 터치 컨트롤 오버레이
+Exec=touch2key run
+Icon=touch2key
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=touch;gamepad;overlay;wayland;

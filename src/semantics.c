@@ -120,6 +120,14 @@ int semantics_resolve(enum device_kind dev, const char *semantic,
         return 0;
     }
     if (dev == DEV_KBD) {
+        if (strcmp(semantic, "wasd") == 0) {
+            out->kind = ACT_WASD;
+            out->directions[0] = KEY_W;
+            out->directions[1] = KEY_S;
+            out->directions[2] = KEY_A;
+            out->directions[3] = KEY_D;
+            return 0;
+        }
         int code = semantics_keycode(semantic);
         if (code < 0) {
             snprintf(err, errlen, "unknown keyboard semantic '%s'", semantic);
@@ -141,6 +149,10 @@ int semantics_resolve(enum device_kind dev, const char *semantic,
         if (strcmp(semantic, "guide") == 0) { out->kind = ACT_PAD_KEY; out->key_code = BTN_MODE; return 0; }
         if (strcmp(semantic, "left_stick_click") == 0) { out->kind = ACT_PAD_KEY; out->key_code = BTN_THUMBL; return 0; }
         if (strcmp(semantic, "right_stick_click") == 0) { out->kind = ACT_PAD_KEY; out->key_code = BTN_THUMBR; return 0; }
+        if (strcmp(semantic, "touchpad_click") == 0) { out->kind = ACT_PAD_KEY; out->key_code = BTN_TOUCH; return 0; }
+        if (strcmp(semantic, "mic_mute") == 0) { out->kind = ACT_PAD_KEY; out->key_code = KEY_MICMUTE; return 0; }
+        /* Switch Pro's Capture button shares MISC1 with DualSense mic mute. */
+        if (strcmp(semantic, "capture") == 0) { out->kind = ACT_PAD_KEY; out->key_code = KEY_MICMUTE; return 0; }
         if (strcmp(semantic, "left_trigger") == 0) { out->kind = ACT_TRIGGER; out->axis_code = ABS_Z; return 0; }
         if (strcmp(semantic, "right_trigger") == 0) { out->kind = ACT_TRIGGER; out->axis_code = ABS_RZ; return 0; }
         if (strcmp(semantic, "left_stick") == 0) {
@@ -161,6 +173,8 @@ int semantics_resolve(enum device_kind dev, const char *semantic,
         if (strcmp(semantic, "left_button") == 0) { out->kind = ACT_MOUSE_BTN; out->mouse_button = BTN_LEFT; return 0; }
         if (strcmp(semantic, "right_button") == 0) { out->kind = ACT_MOUSE_BTN; out->mouse_button = BTN_RIGHT; return 0; }
         if (strcmp(semantic, "middle_button") == 0) { out->kind = ACT_MOUSE_BTN; out->mouse_button = BTN_MIDDLE; return 0; }
+        if (strcmp(semantic, "wheel_up") == 0) { out->kind = ACT_MOUSE_WHEEL; out->wheel_delta = 1; return 0; }
+        if (strcmp(semantic, "wheel_down") == 0) { out->kind = ACT_MOUSE_WHEEL; out->wheel_delta = -1; return 0; }
         if (strcmp(semantic, "touchpad") == 0) { out->kind = ACT_TOUCHPAD; return 0; }
         snprintf(err, errlen, "unknown mouse semantic '%s'", semantic);
         return -1;

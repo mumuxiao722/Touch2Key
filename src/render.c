@@ -66,7 +66,7 @@ static double sd_round_box(double px, double py, double cx, double cy,
 }
 
 static void fill_round_rect(struct fb *fb, double x0, double y0, double w, double h,
-                            double radius, uint32_t color)
+                            double radius, uint32_t color, int corners)
 {
     if (w <= 0 || h <= 0) return;
     double cx = x0 + w * 0.5, cy = y0 + h * 0.5;
@@ -83,7 +83,8 @@ static void fill_round_rect(struct fb *fb, double x0, double y0, double w, doubl
     for (int y = iy0; y < iy1; y++) {
         for (int x = ix0; x < ix1; x++) {
             double px = (double)x + 0.5, py = (double)y + 0.5;
-            double sd = sd_round_box(px, py, cx, cy, hx, hy, radius);
+            int bit = py < cy ? (px < cx ? 1 : 2) : (px < cx ? 8 : 4);
+            double sd = sd_round_box(px, py, cx, cy, hx, hy, corners & bit ? radius : 0);
             double cov = 0.5 - sd;
             if (cov > 0.0) fb_blend(fb, x, y, color, cov > 1.0 ? 1.0 : cov);
         }
@@ -91,7 +92,7 @@ static void fill_round_rect(struct fb *fb, double x0, double y0, double w, doubl
 }
 
 static void stroke_round_rect(struct fb *fb, double x0, double y0, double w, double h,
-                              double radius, double border, uint32_t color)
+                              double radius, double border, uint32_t color, int corners)
 {
     if (w <= 0 || h <= 0 || border <= 0) return;
     double cx = x0 + w * 0.5, cy = y0 + h * 0.5;
@@ -107,7 +108,8 @@ static void stroke_round_rect(struct fb *fb, double x0, double y0, double w, dou
     for (int y = iy0; y < iy1; y++) {
         for (int x = ix0; x < ix1; x++) {
             double px = (double)x + 0.5, py = (double)y + 0.5;
-            double sd = sd_round_box(px, py, cx, cy, hx, hy, radius);
+            int bit = py < cy ? (px < cx ? 1 : 2) : (px < cx ? 8 : 4);
+            double sd = sd_round_box(px, py, cx, cy, hx, hy, corners & bit ? radius : 0);
             double sd_stroke = fabs(sd) - border * 0.5;
             double cov = 0.5 - sd_stroke;
             if (cov > 0.0) fb_blend(fb, x, y, color, cov > 1.0 ? 1.0 : cov);
@@ -267,7 +269,8 @@ static void glyph_for_cp(uint32_t cp, unsigned char rows[5])
 }
 
 static void draw_text_bitmap(struct fb *fb, double cx, double cy, const char *text,
-                             double max_w, double max_h, uint32_t color)
+                             double max_w, double max_h, uint32_t color,
+                             const struct t2k_control *style)
 {
     if (!text || !*text || max_w <= 0 || max_h <= 0) return;
     uint32_t cps[64];
@@ -288,7 +291,9 @@ static void draw_text_bitmap(struct fb *fb, double cx, double cy, const char *te
     if (scale > 12) scale = 12;
     double total_w = (double)cells_w * scale;
     double total_h = 5.0 * scale;
-    double x0 = floor(cx - total_w * 0.5);
+    int rotation = style ? style->text_rotation : 0;
+    double align = style ? style->text_align * fmax(0, max_w - total_w) * 0.5 : 0;
+    double x0 = floor(cx + align - total_w * 0.5);
     double y0 = floor(cy - total_h * 0.5);
     for (int i = 0; i < n; i++) {
         unsigned char rows[5];
@@ -299,8 +304,15 @@ static void draw_text_bitmap(struct fb *fb, double cx, double cy, const char *te
                 int bx = (int)(x0 + ((double)i * 4.0 + (double)c) * scale);
                 int by = (int)(y0 + (double)r * scale);
                 for (int yy = 0; yy < scale; yy++)
-                    for (int xx = 0; xx < scale; xx++)
-                        fb_blend(fb, bx + xx, by + yy, color, 1.0);
+                    for (int xx = 0; xx < scale; xx++) {
+                        int x = bx + xx, y = by + yy;
+                        if (rotation) {
+                            double dx = x + 0.5 - cx, dy = y + 0.5 - cy;
+                            x = (int)floor(cx + (rotation == 90 ? -dy : rotation == 180 ? -dx : dy));
+                            y = (int)floor(cy + (rotation == 90 ? dx : rotation == 180 ? -dy : -dx));
+                        }
+                        fb_blend(fb, x, y, color, 1.0);
+                    }
             }
         }
     }
@@ -324,6 +336,10 @@ static struct {
     void (*surface_mark_dirty)(cairo_surface_t *);
     void (*set_source_rgba)(cairo_t *, double, double, double, double);
     void (*move_to)(cairo_t *, double, double);
+    void (*save)(cairo_t *);
+    void (*restore)(cairo_t *);
+    void (*translate)(cairo_t *, double, double);
+    void (*rotate)(cairo_t *, double);
     PangoLayout *(*pango_cairo_create_layout)(cairo_t *);
     void (*pango_cairo_show_layout)(cairo_t *, PangoLayout *);
     PangoFontDescription *(*pango_font_description_from_string)(const char *);
@@ -357,6 +373,10 @@ static void text_backend_init(void)
     LOAD_SYM(tp.surface_mark_dirty, tp.libcairo, "cairo_surface_mark_dirty");
     LOAD_SYM(tp.set_source_rgba, tp.libcairo, "cairo_set_source_rgba");
     LOAD_SYM(tp.move_to, tp.libcairo, "cairo_move_to");
+    LOAD_SYM(tp.save, tp.libcairo, "cairo_save");
+    LOAD_SYM(tp.restore, tp.libcairo, "cairo_restore");
+    LOAD_SYM(tp.translate, tp.libcairo, "cairo_translate");
+    LOAD_SYM(tp.rotate, tp.libcairo, "cairo_rotate");
     LOAD_SYM(tp.pango_cairo_create_layout, tp.libpangocairo, "pango_cairo_create_layout");
     LOAD_SYM(tp.pango_cairo_show_layout, tp.libpangocairo, "pango_cairo_show_layout");
     LOAD_SYM(tp.pango_font_description_from_string, tp.libpango, "pango_font_description_from_string");
@@ -381,7 +401,8 @@ bool t2k_text_is_pango(void)
 }
 
 static void draw_text_pango(cairo_t *cr, double cx, double cy, const char *text,
-                            double max_w, double max_h, uint32_t color)
+                            double max_w, double max_h, uint32_t color,
+                            const struct t2k_control *style)
 {
     double a = (double)((color >> 24) & 0xff) / 255.0;
     if (a <= 0.0) return;
@@ -393,7 +414,10 @@ static void draw_text_pango(cairo_t *cr, double cx, double cy, const char *text,
     if (b > 1) b = 1;
     PangoLayout *layout = tp.pango_cairo_create_layout(cr);
     if (!layout) return;
-    PangoFontDescription *desc = tp.pango_font_description_from_string("Sans Bold");
+    bool bold = !style || style->bold;
+    const char *font = style && style->italic
+        ? (bold ? "Sans Bold Italic" : "Sans Italic") : (bold ? "Sans Bold" : "Sans");
+    PangoFontDescription *desc = tp.pango_font_description_from_string(font);
     if (!desc) { tp.g_object_unref(layout); return; }
     tp.pango_layout_set_text(layout, text, -1);
     /* measure at a reference size, then scale to fit the control box */
@@ -416,6 +440,7 @@ static void draw_text_pango(cairo_t *cr, double cx, double cy, const char *text,
     tp.pango_font_description_set_absolute_size(desc, px * 1024.0);
     tp.pango_layout_set_font_description(layout, desc);
     tp.pango_layout_get_pixel_size(layout, &w, &h);
+    if (style) cx += style->text_align * fmax(0, max_w - w) * 0.5;
     double x = floor(cx - (double)w * 0.5);
     double y = floor(cy - (double)h * 0.5);
     tp.set_source_rgba(cr, r, g, b, a);
@@ -430,50 +455,41 @@ static void draw_text(struct fb *fb, double cx, double cy, const char *text,
 {
     if (!text || !*text || max_w <= 0 || max_h <= 0) return;
     if (g_cr) {
-        draw_text_pango(g_cr, cx, cy, text, max_w, max_h, color);
+        draw_text_pango(g_cr, cx, cy, text, max_w, max_h, color, NULL);
         return;
     }
-    draw_text_bitmap(fb, cx, cy, text, max_w, max_h, color);
+    draw_text_bitmap(fb, cx, cy, text, max_w, max_h, color, NULL);
 }
 
-/* Buttons are rendered directly as their (customizable) character labels,
- * with no background box/border, per 2026-12-18 design feedback. */
+/* Keep the glyph opaque in both states. Only the plate and rim light up. */
 static void draw_button(struct fb *fb, const struct t2k_snap_ctl *sc)
 {
     const struct t2k_control *c = sc->cfg;
     bool pressed = sc->press_count > 0;
-    bool active = sc->active_count > 0;
-    uint32_t text;
-    if (c->type == CTL_LAYER_SWITCH) {
-        text = pressed ? col_rgba(255, 220, 120, 1.0)
-                       : (active ? col_rgba(255, 210, 110, 0.95) : col_rgba(255, 196, 90, 0.80));
-    } else if (c->action.kind == ACT_EXIT) {
-        text = pressed ? col_rgba(255, 120, 120, 1.0) : col_rgba(255, 150, 150, 0.85);
+    uint32_t text = col_rgba(255, 255, 255, 1.0);
+    uint32_t fill = pressed ? col_rgba(255, 255, 255, 0.34)
+                            : col_rgba(64, 64, 64, 0.48);
+    uint32_t rim = pressed ? col_rgba(255, 255, 255, 0.95)
+                           : col_rgba(192, 192, 192, 0.38);
+    int corners = c->has_corners ? c->corners : 15;
+    double radius = fmin(sc->rh * 0.22, sc->rw * 0.35);
+    fill_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, radius, fill, corners);
+    stroke_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, radius, 2.0, rim, corners);
+    double cx = sc->rx + sc->rw * 0.5, cy = sc->ry + sc->rh * 0.5;
+    bool vertical = c->text_rotation == 90 || c->text_rotation == 270;
+    double tw = (vertical ? sc->rh : sc->rw) * 0.92;
+    double th = (vertical ? sc->rw : sc->rh) * 0.82;
+    if (!g_cr) {
+        draw_text_bitmap(fb, cx, cy, c->label, tw, th, text, c);
+    } else if (c->text_rotation) {
+        tp.save(g_cr);
+        tp.translate(g_cr, cx, cy);
+        tp.rotate(g_cr, c->text_rotation * (acos(-1.0) / 180.0));
+        draw_text_pango(g_cr, 0, 0, c->label, tw, th, text, c);
+        tp.restore(g_cr);
     } else {
-        text = pressed ? col_rgba(255, 255, 255, 1.0)
-                       : (active ? col_rgba(160, 230, 255, 0.95) : col_rgba(245, 248, 255, 0.86));
+        draw_text_pango(g_cr, cx, cy, c->label, tw, th, text, c);
     }
-    if (pressed) {
-        /* Button press feedback: glow/light-up panel only while pressed;
-         * idle controls remain plain text without any box. */
-        uint32_t glow_fill, glow_border;
-        if (c->type == CTL_LAYER_SWITCH) {
-            glow_fill = col_rgba(255, 176, 32, 0.34);
-            glow_border = col_rgba(255, 220, 120, 0.92);
-        } else if (c->action.kind == ACT_EXIT) {
-            glow_fill = col_rgba(232, 64, 64, 0.38);
-            glow_border = col_rgba(255, 140, 140, 0.92);
-        } else {
-            glow_fill = col_rgba(40, 190, 255, 0.34);
-            glow_border = col_rgba(130, 225, 255, 0.95);
-        }
-        double radius = sc->rh * 0.22;
-        if (radius > sc->rw * 0.35) radius = sc->rw * 0.35;
-        fill_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, radius, glow_fill);
-        stroke_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, radius, 2.0, glow_border);
-    }
-    draw_text(fb, sc->rx + sc->rw * 0.5, sc->ry + sc->rh * 0.5,
-              c->label, sc->rw * 0.92, sc->rh * 0.82, text);
 }
 
 static void draw_joystick(struct fb *fb, const struct t2k_snap_ctl *sc)
@@ -482,21 +498,16 @@ static void draw_joystick(struct fb *fb, const struct t2k_snap_ctl *sc)
     double cy = sc->ry + sc->rh * 0.5;
     double radius = (sc->rw < sc->rh ? sc->rw : sc->rh) * 0.5;
     if (radius <= 1) return;
-    /* Floating joystick: body follows the touch-down origin (confirmed good). */
-    double base_x = cx, base_y = cy;
-    if (sc->joy_active) {
-        base_x = sc->base_nx * fb->w;
-        base_y = sc->base_ny * fb->h;
-    }
-    uint32_t fill = sc->joy_active ? col_rgba(16, 32, 44, 0.42) : col_rgba(14, 20, 30, 0.30);
-    uint32_t border = sc->joy_active ? col_rgba(70, 200, 255, 0.92) : col_rgba(230, 238, 250, 0.45);
-    fill_circle(fb, base_x, base_y, radius, fill);
-    stroke_circle(fb, base_x, base_y, radius, 2.5, border);
-    double kx = base_x + sc->knob_dx;
-    double ky = base_y + sc->knob_dy;
+    /* The base belongs to the layout. Relative travel is measured from
+     * touch-down so an off-centre press alone never steers the game. */
+    fill_circle(fb, cx, cy, radius, col_rgba(64, 64, 64, 0.40));
+    stroke_circle(fb, cx, cy, radius, 2.5, col_rgba(180, 180, 180, 0.78));
     double kr = radius * 0.40;
-    fill_circle(fb, kx, ky, kr, sc->joy_active ? col_rgba(40, 190, 255, 0.80) : col_rgba(150, 170, 195, 0.60));
-    stroke_circle(fb, kx, ky, kr, 2.0, col_rgba(255, 255, 255, 0.7));
+    double travel = (radius - kr) / radius;
+    double kx = cx + sc->knob_dx * travel;
+    double ky = cy + sc->knob_dy * travel;
+    fill_circle(fb, kx, ky, kr, col_rgba(255, 255, 255, sc->joy_active ? 1.0 : 0.82));
+    stroke_circle(fb, kx, ky, kr, 2.0, col_rgba(255, 255, 255, 1.0));
 }
 
 /* D-pad controls use plain direction characters. A single-direction dpad
@@ -505,47 +516,55 @@ static void draw_dpad(struct fb *fb, const struct t2k_snap_ctl *sc)
 {
     const struct t2k_control *c = sc->cfg;
     if (c->action.kind == ACT_HAT_DIR) {
-        bool pressed = sc->press_count > 0;
-        bool active = sc->active_count > 0;
-        uint32_t col = pressed ? col_rgba(70, 210, 255, 1.0)
-                               : (active ? col_rgba(160, 230, 255, 0.95) : col_rgba(245, 248, 255, 0.86));
-        draw_text(fb, sc->rx + sc->rw * 0.5, sc->ry + sc->rh * 0.5,
-                  c->label, sc->rw * 0.92, sc->rh * 0.82, col);
+        draw_button(fb, sc);
         return;
     }
     double cx = sc->rx + sc->rw * 0.5;
     double cy = sc->ry + sc->rh * 0.5;
     double radius = (sc->rw < sc->rh ? sc->rw : sc->rh) * 0.5;
     if (radius <= 1) return;
-    double off = radius * 0.58;
-    uint32_t base_col = sc->dpad_active ? col_rgba(245, 248, 255, 0.72) : col_rgba(245, 248, 255, 0.58);
-    uint32_t hot_col = col_rgba(70, 210, 255, 1.0);
-    double glyph_scale = radius * 0.50;
-    if (glyph_scale < 10) glyph_scale = radius * 1.1;
-    draw_text(fb, cx, cy - off, "\xE2\x86\x91", glyph_scale * 1.6, glyph_scale,
-              sc->dir_y < 0 ? hot_col : base_col);
-    draw_text(fb, cx + off, cy, "\xE2\x86\x92", glyph_scale * 1.6, glyph_scale,
-              sc->dir_x > 0 ? hot_col : base_col);
-    draw_text(fb, cx, cy + off, "\xE2\x86\x93", glyph_scale * 1.6, glyph_scale,
-              sc->dir_y > 0 ? hot_col : base_col);
-    draw_text(fb, cx - off, cy, "\xE2\x86\x90", glyph_scale * 1.6, glyph_scale,
-              sc->dir_x < 0 ? hot_col : base_col);
+    const char *arrows[3][3] = {{NULL, "▲", NULL}, {"◀", NULL, "▶"}, {NULL, "▼", NULL}};
+    double w = sc->rw / 3, h = sc->rh / 3;
+    double gap = fmax(1, radius * 0.022);
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+            int dx = col - 1, dy = row - 1;
+            double x = cx + dx * w, y = cy + dy * h;
+            bool hot = (dx || dy) && dx == sc->dir_x && dy == sc->dir_y;
+            uint32_t fill = hot ? col_rgba(255, 255, 255, 0.35) : col_rgba(64, 64, 64, 0.48);
+            static const int masks[3][3] = {{1, 0, 2}, {0, 0, 0}, {8, 0, 4}};
+            int corners = masks[row][col] & (c->has_corners ? c->corners : 15);
+            fill_round_rect(fb, x - (w-gap)/2, y - (h-gap)/2, w-gap, h-gap,
+                            radius * 0.28, fill, corners);
+            stroke_round_rect(fb, x - (w-gap)/2, y - (h-gap)/2, w-gap, h-gap,
+                              radius * 0.28, 1, col_rgba(192, 192, 192, 0.38), corners);
+            if (arrows[row][col])
+                draw_text(fb, x, y, arrows[row][col], radius * 0.47, radius * 0.42,
+                          col_rgba(255, 255, 255, 1));
+        }
+    }
 }
 
 static void draw_touchpad(struct fb *fb, const struct t2k_snap_ctl *sc)
 {
-    uint32_t fill = sc->tp_count > 0 ? col_rgba(20, 42, 58, 0.34) : col_rgba(14, 20, 30, 0.22);
-    uint32_t border = sc->tp_count > 0 ? col_rgba(70, 200, 255, 0.85) : col_rgba(230, 238, 250, 0.38);
-    fill_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, sc->rh * 0.14, fill);
-    stroke_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, sc->rh * 0.14, 2.0, border);
+    uint32_t fill = sc->tp_count > 0 ? col_rgba(255, 255, 255, 0.30) : col_rgba(64, 64, 64, 0.40);
+    uint32_t border = sc->tp_count > 0 ? col_rgba(255, 255, 255, 0.95) : col_rgba(192, 192, 192, 0.38);
+    fill_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, sc->rh * 0.14, fill, 15);
+    stroke_round_rect(fb, sc->rx, sc->ry, sc->rw, sc->rh, sc->rh * 0.14, 2.0, border, 15);
     draw_text(fb, sc->rx + sc->rw * 0.5, sc->ry + sc->rh * 0.5,
-              sc->cfg->label, sc->rw * 0.68, sc->rh * 0.38, col_rgba(255, 255, 255, 0.72));
+              sc->cfg->label, sc->rw * 0.68, sc->rh * 0.38, col_rgba(255, 255, 255, 1.0));
 }
 
 void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int h)
 {
     if (!snap || !pixels || w <= 0 || h <= 0) return;
     memset(pixels, 0, (size_t)w * (size_t)h * 4);
+    t2k_render_frame_on_clear_buffer(snap, pixels, w, h);
+}
+
+void t2k_render_frame_on_clear_buffer(const struct t2k_snap *snap, uint32_t *pixels, int w, int h)
+{
+    if (!snap || !pixels || w <= 0 || h <= 0) return;
     text_backend_init();
     g_cr = NULL;
     g_cr_surface = NULL;
@@ -557,11 +576,12 @@ void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int 
         }
     }
     struct fb fb = { .px = pixels, .w = w, .h = h };
-    if (snap->n_controls <= 0) goto done;
     for (int i = 0; i < snap->n_controls; i++) {
         const struct t2k_snap_ctl *sc = &snap->ctls[i];
         if (sc->layer_idx < 0 || sc->layer_idx >= snap->n_layers) continue;
-        if (!snap->layer_visible[sc->layer_idx]) continue;
+        bool fixed_gui = !strcmp(sc->cfg->action_name, "toggle_gui");
+        if (!snap->layer_visible[sc->layer_idx] &&
+            !(snap->controls_hidden && fixed_gui)) continue;
         switch (sc->cfg->type) {
         case CTL_BUTTON:
         case CTL_LAYER_SWITCH:
@@ -578,8 +598,23 @@ void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int 
             break;
         }
     }
-done:
+    /* Draw after every layout control, without a font or a translated label. */
     if (g_cr_surface) tp.surface_flush(g_cr_surface);
+    const struct t2k_snap_ctl *m = &snap->menu;
+    if (m->cfg && m->rw > 0 && m->rh > 0) {
+        double size = fmin(m->rw, m->rh);
+        double x = m->rx + m->rw * .5, y = m->ry + m->rh * .5;
+        double bar = fmax(2, size * .046);
+        double radius = fmin(m->rh * .22, m->rw * .35);
+        uint32_t white = col_rgba(255, 255, 255, .98);
+        fill_round_rect(&fb, m->rx, m->ry, m->rw, m->rh, radius,
+                        col_rgba(48, 48, 48, .69), 15);
+        stroke_round_rect(&fb, m->rx, m->ry, m->rw, m->rh, radius,
+                          fmax(1, size * .018), col_rgba(255, 255, 255, .44), 15);
+        for (int j = -1; j <= 1; j++)
+            fill_round_rect(&fb, x - size * .20, y + j * size * .125 - bar * .5,
+                            size * .40, bar, bar * .5, white, 15);
+    }
     if (g_cr) tp.destroy(g_cr);
     if (g_cr_surface) tp.surface_destroy(g_cr_surface);
     g_cr = NULL;

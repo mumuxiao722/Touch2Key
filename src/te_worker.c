@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -38,6 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "te_ipc.h"
+#include "util.h"
 
 #define ABS_SLIDER 34
 
@@ -45,12 +47,8 @@ int rotation = 0;
 int virtual_mouse_fd = 0;
 int touchpad_enable = 0;
 int dragging = 0;
-int check_for_dragging = 0;
 static int held_buttons = 0;
-
-static int timer_ready = 0;
-static timer_t drag_timer;
-static struct itimerspec itime_start, itime_stop;
+static int two_finger_scrolled = 0;
 static struct input_absinfo max_x, max_y;
 
 static void set_event_time(struct input_event *ie)
@@ -78,7 +76,13 @@ static void open_virtual_mouse(void)
 {
     if (virtual_mouse_fd != 0) return;
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) { perror("te_worker: open /dev/uinput"); return; }
+    if (fd < 0) {
+        char msg[512];
+        t2k_format_uinput_open_error(msg, sizeof(msg),
+                                     "te_worker: open /dev/uinput", errno);
+        fprintf(stderr, "%s\n", msg);
+        return;
+    }
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
@@ -87,6 +91,7 @@ static void open_virtual_mouse(void)
     ioctl(fd, UI_SET_RELBIT, REL_X);
     ioctl(fd, UI_SET_RELBIT, REL_Y);
     ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+    ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
     /* preserve upstream TouchpadEmulator mouse property */
     ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
 
@@ -112,12 +117,6 @@ static void close_virtual_mouse(void)
 
 static void disable_touchpad(void)
 {
-    if (timer_ready) {
-        struct itimerspec zero;
-        memset(&zero, 0, sizeof(zero));
-        timer_settime(drag_timer, 0, &zero, NULL);
-        timer_ready = 0;
-    }
     if (touchpad_enable) {
         /* release any held mouse button before closing */
         if (dragging) {
@@ -144,21 +143,11 @@ static void enable_touchpad(void)
     touchpad_enable = 1;
 }
 
-static void drag_timeout(union sigval val)
-{
-    (void)val;
-    if (check_for_dragging) {
-        dragging = 1;
-        check_for_dragging = 0;
-        emit(virtual_mouse_fd, EV_KEY, BTN_LEFT, 1);
-        emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
-    }
-}
-
 /* ---- retained TouchpadEmulator gesture state machine ---- */
 static int touch_active = 0;
 static int fingers = 0;
 static int active_mt_slot = 0;
+static int tap_flags;
 static int check_for_click = 0;
 static int check_for_tap_drag = 0;
 static int init_prev_x = 0, init_prev_y = 0;
@@ -177,19 +166,16 @@ static void te_process_event(struct input_event touchscreen_event)
         time_active = cur_time;
         struct timeval ret_time;
         timersub(&cur_time, &time_release, &ret_time);
-        if (check_for_tap_drag && ret_time.tv_sec == 0 && ret_time.tv_usec < 150000) {
+        if (!(tap_flags & TE_NO_TAP_DRAG) && check_for_tap_drag && ret_time.tv_sec == 0 && ret_time.tv_usec < 150000) {
             dragging = 1;
             check_for_tap_drag = 0;
             emit(virtual_mouse_fd, EV_KEY, BTN_LEFT, 1);
             emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
-        } else if (fingers <= 1) {
-            check_for_dragging = 1;
-            if (timer_ready) timer_settime(drag_timer, 0, &itime_start, NULL);
         }
         init_prev_x = 1;
         init_prev_y = 1;
-        check_for_click = 1;
-        check_for_tap_drag = 1;
+        check_for_click = !(tap_flags & TE_NO_SINGLE);
+        check_for_tap_drag = !(tap_flags & TE_NO_TAP_DRAG);
     }
 
     if (touchscreen_event.type == EV_KEY && touchscreen_event.value == 0 && touchscreen_event.code == BTN_TOUCH) {
@@ -210,21 +196,18 @@ static void te_process_event(struct input_event touchscreen_event)
             emit(virtual_mouse_fd, EV_KEY, BTN_LEFT, 0);
             dragging = 0;
         }
-        check_for_dragging = 0;
-        if (timer_ready) timer_settime(drag_timer, 0, &itime_stop, NULL);
     }
 
     if (touchscreen_event.type == EV_ABS && touchscreen_event.code == ABS_MT_TRACKING_ID && touchscreen_event.value >= 0) {
         fingers++;
         if (fingers > 1) {
-            check_for_dragging = 0;
-            if (timer_ready) timer_settime(drag_timer, 0, &itime_stop, NULL);
             check_for_click = 0;
             check_for_tap_drag = 0;
         }
         if (fingers == 2) {
             two_finger_time_active.tv_sec = touchscreen_event.input_event_sec;
             two_finger_time_active.tv_usec = touchscreen_event.input_event_usec;
+            two_finger_scrolled = 0;
         }
     }
 
@@ -235,7 +218,8 @@ static void te_process_event(struct input_event touchscreen_event)
             cur_time.tv_usec = touchscreen_event.input_event_usec;
             struct timeval ret_time;
             timersub(&cur_time, &two_finger_time_active, &ret_time);
-            if (ret_time.tv_sec == 0 && ret_time.tv_usec < 150000) {
+            if (!(tap_flags & TE_NO_TWO_FINGER) && !two_finger_scrolled &&
+                ret_time.tv_sec == 0 && ret_time.tv_usec < 300000) {
                 emit(virtual_mouse_fd, EV_KEY, BTN_RIGHT, 1);
                 emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
                 emit(virtual_mouse_fd, EV_KEY, BTN_RIGHT, 0);
@@ -244,8 +228,6 @@ static void te_process_event(struct input_event touchscreen_event)
             init_prev_x = 1;
             init_prev_y = 1;
         }
-        check_for_dragging = 0;
-        if (timer_ready) timer_settime(drag_timer, 0, &itime_stop, NULL);
         if (fingers > 1) {
             check_for_click = 0;
             check_for_tap_drag = 0;
@@ -257,8 +239,6 @@ static void te_process_event(struct input_event touchscreen_event)
     if (touchscreen_event.type == EV_ABS && (touchscreen_event.code == ABS_X || touchscreen_event.code == ABS_MT_POSITION_X)) {
         if (!(active_mt_slot > 0 && touchscreen_event.code == ABS_MT_POSITION_X)) {
             if (touch_active && (!init_prev_x && touchscreen_event.value != prev_x)) {
-                check_for_dragging = 0;
-                if (timer_ready) timer_settime(drag_timer, 0, &itime_stop, NULL);
                 check_for_click = 0;
                 check_for_tap_drag = 0;
             }
@@ -282,8 +262,6 @@ static void te_process_event(struct input_event touchscreen_event)
     if (touchscreen_event.type == EV_ABS && (touchscreen_event.code == ABS_Y || touchscreen_event.code == ABS_MT_POSITION_Y)) {
         if (!(active_mt_slot > 0 && touchscreen_event.code == ABS_MT_POSITION_Y)) {
             if (touch_active && (!init_prev_y && touchscreen_event.value != prev_y)) {
-                check_for_dragging = 0;
-                if (timer_ready) timer_settime(drag_timer, 0, &itime_stop, NULL);
                 check_for_click = 0;
                 check_for_tap_drag = 0;
             }
@@ -342,6 +320,62 @@ static void feed_and_sync(int type, int code, int value)
     te_process_event(ie);
 }
 
+static int two_scroll_active = 0;
+static double two_scroll_last_x = 0.0, two_scroll_last_y = 0.0;
+static double two_scroll_acc_x = 0.0, two_scroll_acc_y = 0.0;
+
+static void worker_two_finger_scroll(void)
+{
+    int active = 0;
+    double ax = 0.0, ay = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (!in_slots[i].active || in_slots[i].up_pending) continue;
+        active++;
+        ax += (double)in_slots[i].x;
+        ay += (double)in_slots[i].y;
+    }
+    if (active != 2) {
+        two_scroll_active = 0;
+        two_scroll_acc_x = 0.0;
+        two_scroll_acc_y = 0.0;
+        return;
+    }
+    ax *= 0.5;
+    ay *= 0.5;
+    if (!two_scroll_active) {
+        two_scroll_active = 1;
+        two_scroll_last_x = ax;
+        two_scroll_last_y = ay;
+        two_scroll_acc_x = 0.0;
+        two_scroll_acc_y = 0.0;
+        return;
+    }
+    double dx = ax - two_scroll_last_x;
+    double dy = ay - two_scroll_last_y;
+    two_scroll_last_x = ax;
+    two_scroll_last_y = ay;
+    if (fabs(dx) < 0.01 && fabs(dy) < 0.01) return;
+    two_finger_scrolled = 1;
+    two_scroll_acc_x += dx;
+    two_scroll_acc_y += dy;
+    const double step = 64.0;
+    int wy = (int)(two_scroll_acc_y / step);
+    int wx = (int)(two_scroll_acc_x / step);
+    int emitted = 0;
+    if (wy != 0) {
+        two_scroll_acc_y -= (double)wy * step;
+        emit(virtual_mouse_fd, EV_REL, REL_WHEEL, wy);
+        emitted = 1;
+    }
+    if (wx != 0) {
+        two_scroll_acc_x -= (double)wx * step;
+        emit(virtual_mouse_fd, EV_REL, REL_HWHEEL, wx);
+        emitted = 1;
+    }
+    if (emitted)
+        emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
+}
+
 static void worker_handle_msg(const struct te_msg *m)
 {
     if (m->magic != TE_IPC_MAGIC) return;
@@ -383,6 +417,10 @@ static void worker_handle_msg(const struct te_msg *m)
         if (m->slot < 0 || m->slot >= 16) break;
         struct in_slot *s = &in_slots[m->slot];
         if (!s->active) break;
+        if (m->type == TE_MSG_SLOT_CANCEL) {
+            check_for_click = check_for_tap_drag = 0;
+            tap_flags |= TE_NO_TWO_FINGER;
+        }
         s->up_pending = 1;
         break;
     }
@@ -392,6 +430,13 @@ static void worker_handle_msg(const struct te_msg *m)
         int bit = 1 << (btn - BTN_LEFT);
         if (m->value) held_buttons |= bit; else held_buttons &= ~bit;
         emit(virtual_mouse_fd, EV_KEY, btn, m->value ? 1 : 0);
+        emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
+        break;
+    }
+    case TE_MSG_MOUSE_WHEEL: {
+        if (m->x != REL_WHEEL && m->x != REL_HWHEEL) break;
+        if (m->value == 0) break;
+        emit(virtual_mouse_fd, EV_REL, m->x, m->value);
         emit(virtual_mouse_fd, EV_SYN, SYN_REPORT, 0);
         break;
     }
@@ -431,6 +476,7 @@ static void worker_handle_msg(const struct te_msg *m)
         for (int q = 0; q < 16; q++)
             if (in_slots[q].active && !in_slots[q].down_pending) any_before++;
         if (any_before == 0 && !sent_down_touch) {
+            tap_flags = m->value;
             feed_and_sync(EV_KEY, BTN_TOUCH, 1);
             sent_down_touch = 1;
         }
@@ -457,6 +503,7 @@ static void worker_handle_msg(const struct te_msg *m)
         }
         s->moved = 0;
     }
+    worker_two_finger_scroll();
 }
 
 static volatile sig_atomic_t running = 1;
@@ -481,20 +528,6 @@ int main(int argc, char **argv)
     memset(&max_x, 0, sizeof(max_x));
     memset(&max_y, 0, sizeof(max_y));
     max_x.maximum = 1000; max_y.maximum = 1000;
-
-    /* hold-to-drag timer, as in upstream TouchpadEmulator */
-    struct sigevent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.sigev_notify = SIGEV_THREAD;
-    ev.sigev_notify_function = &drag_timeout;
-    if (timer_create(CLOCK_MONOTONIC, &ev, &drag_timer) == 0) {
-        timer_ready = 1;
-        itime_start.it_value.tv_sec = 1;
-        itime_start.it_value.tv_nsec = 0;
-        itime_start.it_interval.tv_sec = 0;
-        itime_start.it_interval.tv_nsec = 0;
-        memset(&itime_stop, 0, sizeof(itime_stop));
-    }
 
     unlink(sock_path);
     int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

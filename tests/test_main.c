@@ -3,9 +3,14 @@
  */
 #define _GNU_SOURCE
 #include "config.h"
+#include "t2k-config.h"
+#ifdef T2K_HAVE_LIBINPUT
+#include "blocked_touch.h"
+#endif
 #include "input.h"
 #include "json.h"
 #include "output.h"
+#include "overlay.h"
 #include "probe.h"
 #include "render.h"
 #include "semantics.h"
@@ -20,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_failures = 0;
@@ -46,6 +52,7 @@ static const char *test_layout_json =
 "   {\"id\":\"main\",\"uuid\":\"u-main\",\"visible_when\":\"always\",\"controls\":["
 "    {\"id\":\"a\",\"uuid\":\"u-a\",\"type\":\"button\",\"label\":\"A\",\"rect\":{\"x\":0.8,\"y\":0.6,\"w\":0.2,\"h\":0.2},\"bind\":{\"device\":\"pad0\",\"semantic\":\"south\"}},"
 "    {\"id\":\"stick\",\"uuid\":\"u-stick\",\"type\":\"joystick\",\"rect\":{\"x\":0.02,\"y\":0.5,\"w\":0.3,\"h\":0.4},\"bind\":{\"device\":\"pad0\",\"semantic\":\"left_stick\"},\"deadzone\":0.08},"
+"    {\"id\":\"rstick\",\"uuid\":\"u-rstick\",\"type\":\"joystick\",\"rect\":{\"x\":0.55,\"y\":0.5,\"w\":0.2,\"h\":0.2},\"bind\":{\"device\":\"pad0\",\"semantic\":\"right_stick\"},\"deadzone\":0.08},"
 "    {\"id\":\"dpad\",\"uuid\":\"u-dpad\",\"type\":\"dpad\",\"rect\":{\"x\":0.3,\"y\":0.5,\"w\":0.2,\"h\":0.2},\"bind\":{\"device\":\"pad0\",\"semantic\":\"dpad\"},\"deadzone\":0.3,\"hysteresis_deg\":12.0},"
 "    {\"id\":\"tp\",\"uuid\":\"u-tp\",\"type\":\"touchpad\",\"rect\":{\"x\":0.4,\"y\":0.7,\"w\":0.2,\"h\":0.2},\"bind\":{\"device\":\"mouse0\",\"semantic\":\"touchpad\"}},"
 "    {\"id\":\"k\",\"uuid\":\"u-k\",\"type\":\"button\",\"rect\":{\"x\":0.1,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"kbd0\",\"semantic\":\"space\"}},"
@@ -213,6 +220,16 @@ static void test_json_parser(void)
     CHECK(v == NULL, "json trailing data rejected");
     v = json_parse("[1,2", err, sizeof(err));
     CHECK(v == NULL, "json truncated rejected");
+    v = json_parse("[\"跳跃·🎮\",\"\\u8df3\\u8dc3\\u00b7\\ud83c\\udfae\"]", err, sizeof(err));
+    CHECK(v && !strcmp(v->u.array.items[0]->u.string, "跳跃·🎮") &&
+          !strcmp(v->u.array.items[1]->u.string, "跳跃·🎮"), "literal and escaped UTF-8 match");
+    json_free(v);
+    const char *bad[] = {"\"\xe4\xb8", "\"\xc0\x80\"", "\"\xed\xa0\x80\"", "\"\\udfff\""};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        v = json_parse(bad[i], err, sizeof(err));
+        CHECK(!v, "invalid UTF-8 string rejected");
+        json_free(v);
+    }
 }
 
 static void test_config_validation(void)
@@ -240,21 +257,60 @@ static void test_config_validation(void)
     CHECK(t2k_config_orientation_index(&cfg, 500, 1000) == 1, "orientation portrait");
     t2k_config_free(&cfg);
 
-    const char *p0_like_ps5 =
+    const char *ps5_only =
         "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
-        "{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\"},"
-        "{\"id\":\"pad1\",\"type\":\"ps5\",\"backend\":\"usbip\"}],"
+        "{\"id\":\"pad0\",\"type\":\"ps5\",\"backend\":\"usbip\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":["
+        "{\"id\":\"a\",\"uuid\":\"u\",\"type\":\"button\",\"rect\":{\"x\":0.1,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"south\"}}]}]}}}";
+    CHECK(t2k_config_parse(ps5_only, &cfg, err, sizeof(err)) == 0,
+          "accepts PS5 USBIP controller (%s)", err);
+    CHECK(cfg.n_controllers == 1 && cfg.controllers[0].pad_index == 0 &&
+          t2k_config_requires_usbip(&cfg) && t2k_config_pad_count(&cfg) == 1,
+          "PS5 USBIP controller metadata");
+    c = find_ctl(&cfg, 0, "main", "a");
+    CHECK(c && c->action.pad_index == 0, "PS5 action pad_index resolved");
+    t2k_config_free(&cfg);
+
+    const char *ps4_uinput =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
+        "{\"id\":\"pad0\",\"type\":\"ps4\",\"backend\":\"uinput\"}],"
         "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":[]}]}}}";
-    CHECK(t2k_config_parse(p0_like_ps5, &cfg, err, sizeof(err)) < 0 && strstr(err, "USBIP") != NULL,
-          "rejects PS5 USBIP controller (%s)", err);
+    CHECK(t2k_config_parse(ps4_uinput, &cfg, err, sizeof(err)) < 0 && strstr(err, "requires backend usbip") != NULL,
+          "rejects PS4 uinput backend (%s)", err);
+
+    const char *xbox_usbip =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
+        "{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"usbip\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":[]}]}}}";
+    CHECK(t2k_config_parse(xbox_usbip, &cfg, err, sizeof(err)) == 0,
+          "accepts Xbox USBIP controller (%s)", err);
+    CHECK(t2k_config_requires_usbip(&cfg), "Xbox USBIP requires usbip capability");
+    t2k_config_free(&cfg);
 
     const char *two_pads =
         "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
         "{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\"},"
         "{\"id\":\"pad1\",\"type\":\"xbox\",\"backend\":\"uinput\"}],"
         "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":[]}]}}}";
-    CHECK(t2k_config_parse(two_pads, &cfg, err, sizeof(err)) < 0 && strstr(err, "multi-gamepad") != NULL,
-          "rejects multi-gamepad (%s)", err);
+    CHECK(t2k_config_parse(two_pads, &cfg, err, sizeof(err)) < 0 && strstr(err, "experimental") != NULL,
+          "requires experimental flag for multi-gamepad (%s)", err);
+
+    const char *two_pads_exp =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
+        "{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\",\"primary\":true},"
+        "{\"id\":\"pad1\",\"type\":\"ps5\",\"backend\":\"usbip\",\"experimental\":true}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":["
+        "{\"id\":\"stick\",\"uuid\":\"u1\",\"type\":\"joystick\",\"rect\":{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2},\"bind\":{\"device\":\"pad1\",\"semantic\":\"left_stick\"}},"
+        "{\"id\":\"a\",\"uuid\":\"u2\",\"type\":\"button\",\"rect\":{\"x\":0.5,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"south\"}}]}]}}}";
+    CHECK(t2k_config_parse(two_pads_exp, &cfg, err, sizeof(err)) == 0,
+          "accepts experimental multi-gamepad layout (%s)", err);
+    CHECK(t2k_config_pad_count(&cfg) == 2 && cfg.controllers[1].pad_index == 1,
+          "pad slots assigned");
+    c = find_ctl(&cfg, 0, "main", "stick");
+    CHECK(c && c->action.pad_index == 1 && c->action.controller_index == 1,
+          "pad1 action resolves pad_index=1");
+    CHECK(t2k_config_requires_usbip(&cfg), "multi-gamepad with PS5 requires USBIP");
+    t2k_config_free(&cfg);
 
     const char *bad_sem =
         "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
@@ -292,8 +348,190 @@ static void test_config_validation(void)
 
     struct t2k_config defcfg;
     CHECK(t2k_config_load("layouts/default.json", &defcfg, err, sizeof(err)) == 0, "default layout validates: %s", err);
-    CHECK(defcfg.orientations[0].n_controls == 22, "default landscape controls=%d", defcfg.orientations[0].n_controls);
+    CHECK(defcfg.touch_mode == T2K_TOUCHPAD && defcfg.n_controllers == 2 &&
+          defcfg.gamepad_controller == -1 && defcfg.kbd_controller >= 0 &&
+          defcfg.mouse_controller >= 0 && t2k_config_pad_count(&defcfg) == 0,
+          "default layout is keyboard+mouse");
+    CHECK(defcfg.n_orientations == 1 &&
+          !strcmp(defcfg.orientations[0].name, "landscape") &&
+          defcfg.orientations[0].n_layers == 1 &&
+          defcfg.orientations[0].n_controls == 10,
+          "default WASD layout shape");
+    const struct t2k_control *wasd = find_ctl(&defcfg, 0, "main", "move");
+    CHECK(wasd && wasd->action.kind == ACT_WASD, "default layout has WASD keyboard stick");
+    CHECK(!defcfg.vibration, "keyboard+mouse default cannot enable vibration");
+    CHECK(!find_ctl(&defcfg, 0, "main", "interact"), "default layout has no Minecraft-only E key");
+    const struct t2k_control *pri = find_ctl(&defcfg, 0, "main", "mouse_primary");
+    CHECK(pri && pri->follow_mouse && t2k_control_visible(pri, false) &&
+          t2k_control_visible(pri, true), "primary button follows the finger in both scenes");
+    const struct t2k_control *sec = find_ctl(&defcfg, 0, "main", "mouse_secondary");
+    /* Coordinates use short-edge sizing; default layout targets a 3:2 screen. */
+    CHECK(sec && pri && pri->has_corners && pri->corners == 9 &&
+          sec->has_corners && sec->corners == 6 &&
+          fabs((pri->rect.x + pri->rect.w * 2.0 / 3.0) - sec->rect.x) < 1e-6 &&
+          sec->rect.y == pri->rect.y && sec->rect.h == pri->rect.h,
+          "PRI/SEC form a joined left/right half-rounded button pair");
+    const struct t2k_control *gui = find_ctl(&defcfg, 0, "main", "gui");
+    CHECK(gui && !strcmp(gui->action_name, "toggle_gui") &&
+          !strcmp(gui->label, "GUI") && gui->has_corners && gui->corners == 15 &&
+          !gui->draggable && gui->rect.w > gui->rect.h &&
+          gui->rect.x > 0.85f && gui->rect.y < 0.05f &&
+          gui->rect.x + gui->rect.w * 2.0 / 3.0 <= 0.995,
+          "default layout has top-right rectangular fixed GUI key");
+    const struct t2k_control *esc = find_ctl(&defcfg, 0, "main", "escape");
+    CHECK(esc && esc->action.kind == ACT_KEY && !strcmp(esc->semantic, "escape") &&
+          t2k_control_visible(esc, false) && t2k_control_visible(esc, true),
+          "WASD can open and dismiss the game menu with Escape");
+    const struct t2k_control *tab = find_ctl(&defcfg, 0, "main", "tab");
+    const struct t2k_control *ctrl_c = find_ctl(&defcfg, 0, "main", "ctrl_c");
+    CHECK(tab && ctrl_c && esc->has_corners && esc->corners == 9 &&
+          tab->has_corners && tab->corners == 0 &&
+          ctrl_c->has_corners && ctrl_c->corners == 6 &&
+          fabs((esc->rect.x + esc->rect.w * 2.0 / 3.0) - tab->rect.x) < 1e-6 &&
+          fabs((tab->rect.x + tab->rect.w * 2.0 / 3.0) - ctrl_c->rect.x) < 1e-6 &&
+          esc->rect.y == tab->rect.y && tab->rect.y == ctrl_c->rect.y,
+          "ESC/TAB/CTRL+C form a joined segmented top row");
     t2k_config_free(&defcfg);
+
+    CHECK(t2k_config_load("layouts/xbox-uinput.json", &defcfg, err, sizeof(err)) == 0,
+          "Xbox uinput template validates: %s", err);
+    CHECK(defcfg.touch_mode == T2K_TOUCHSCREEN_BLOCKED && defcfg.n_controllers == 1,
+          "pad template starts in buttons-only mode with one gamepad");
+    CHECK(!defcfg.vibration, "Xbox uinput template cannot enable vibration");
+    for (int oi = 0; oi < 2; ++oi) {
+        CHECK(!find_ctl(&defcfg, oi, "main", "menu"), "no layout-owned menu in orientation %d", oi);
+        CHECK(defcfg.orientations[oi].n_layers == 1, "pad template needs no manual layer");
+        CHECK(defcfg.orientations[oi].n_controls == 17 &&
+              find_ctl(&defcfg, oi, "main", "l3") && find_ctl(&defcfg, oi, "main", "r3"),
+              "full gamepad in orientation %d", oi);
+        const struct t2k_control *fixed_gui = find_ctl(&defcfg, oi, "main", "gui");
+        CHECK(fixed_gui && !strcmp(fixed_gui->action_name, "toggle_gui") &&
+              fixed_gui->has_corners && fixed_gui->corners == 15 &&
+              !strcmp(fixed_gui->label, "GUI"),
+              "fixed GUI key in orientation %d", oi);
+    }
+    const struct t2k_control *start = find_ctl(&defcfg, 0, "main", "start");
+    CHECK(start && !strcmp(start->label, "Menu") && !strcmp(start->semantic, "start"),
+          "Xbox Menu is distinct from the quick menu");
+    const struct t2k_control *rm = find_ctl(&defcfg, 0, "main", "rmove");
+    CHECK(rm && rm->type == CTL_JOYSTICK && rm->action.kind == ACT_JOYSTICK &&
+          rm->action.joy_axis_x == ABS_RX && rm->action.joy_axis_y == ABS_RY,
+          "Xbox uinput landscape includes right stick on RX/RY");
+    t2k_config_free(&defcfg);
+
+    const char *usbip_layouts[] = {
+        "layouts/ps4.json", "layouts/ps5.json", "layouts/switch.json", "layouts/xbox-usbip.json"
+    };
+    for (size_t i = 0; i < sizeof(usbip_layouts) / sizeof(usbip_layouts[0]); i++) {
+        CHECK(t2k_config_load(usbip_layouts[i], &defcfg, err, sizeof(err)) == 0,
+              "%s validates: %s", usbip_layouts[i], err);
+        CHECK(defcfg.vibration, "%s allows vibration", usbip_layouts[i]);
+        const struct t2k_control *pad_gui = find_ctl(&defcfg, 0, "main", "gui");
+        CHECK(pad_gui && pad_gui->rect.x > 0.85f && pad_gui->rect.y < 0.05f &&
+              pad_gui->rect.x + pad_gui->rect.w * 2.0 / 3.0 <= 0.995,
+              "%s has top-right GUI fixed key", usbip_layouts[i]);
+        t2k_config_free(&defcfg);
+    }
+    CHECK(t2k_config_load("layouts/switch.json", &defcfg, err, sizeof(err)) == 0,
+          "Switch Pro template validates: %s", err);
+    for (int oi = 0; oi < 2; ++oi) {
+        const struct t2k_control *cap = find_ctl(&defcfg, oi, "main", "capture");
+        CHECK(cap && !strcmp(cap->semantic, "capture") && !strcmp(cap->label, "Capture"),
+              "Switch Pro Capture key in orientation %d maps to MISC1", oi);
+    }
+    t2k_config_free(&defcfg);
+    const char *ps_layouts[] = { "layouts/ps4.json", "layouts/ps5.json" };
+    for (size_t i = 0; i < sizeof(ps_layouts) / sizeof(ps_layouts[0]); i++) {
+        CHECK(t2k_config_load(ps_layouts[i], &defcfg, err, sizeof(err)) == 0,
+              "%s validates: %s", ps_layouts[i], err);
+        for (int oi = 0; oi < 2; ++oi) {
+            const struct t2k_control *lm = find_ctl(&defcfg, oi, "main", "move");
+            const struct t2k_control *rm = find_ctl(&defcfg, oi, "main", "rmove");
+            CHECK(lm && rm && lm->rect.y == rm->rect.y &&
+                  lm->rect.w == rm->rect.w && lm->rect.h == rm->rect.h &&
+                  rm->rect.x - lm->rect.x > 0.2f,
+                  "%s orientation %d has parallel left/right sticks",
+                  ps_layouts[i], oi);
+        }
+        t2k_config_free(&defcfg);
+    }
+    const char *vib_uinput =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"vibration\":true,\"controllers\":["
+        "{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\","
+        "\"visible_when\":\"always\",\"controls\":[]}]}}}";
+    CHECK(t2k_config_parse(vib_uinput, &defcfg, err, sizeof(err)) == 0,
+          "uinput vibration request parses: %s", err);
+    CHECK(!defcfg.vibration, "Xbox uinput vibration request is forced off");
+    t2k_config_free(&defcfg);
+    const char *vib_bad =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"vibration\":\"yes\",\"controllers\":["
+        "{\"id\":\"pad0\",\"type\":\"ps4\",\"backend\":\"usbip\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\","
+        "\"visible_when\":\"always\",\"controls\":[]}]}}}";
+    CHECK(t2k_config_parse(vib_bad, &defcfg, err, sizeof(err)) < 0,
+          "rejects non-boolean vibration setting");
+
+    const char *legacy_menu =
+        "{\"version\":1,\"controllers\":[],\"orientations\":{\"landscape\":{\"layers\":["
+        "{\"id\":\"main\",\"uuid\":\"m\",\"controls\":["
+        "{\"id\":\"copy\",\"uuid\":\"custom\",\"type\":\"layer_switch_button\",\"target_layer\":\"gui\","
+        "\"label\":\"菜单\",\"rect\":{\"x\":0.1,\"y\":0.2,\"w\":0.1,\"h\":0.1}}]},"
+        "{\"id\":\"gui\",\"uuid\":\"t2k-lgui\",\"visible_when\":\"layer_active:gui\",\"controls\":["
+        "{\"id\":\"resume\",\"uuid\":\"t2k-resume\",\"type\":\"layer_switch_button\",\"target_layer\":\"main\","
+        "\"rect\":{\"x\":0.2,\"y\":0.2,\"w\":0.1,\"h\":0.1}},"
+        "{\"id\":\"exit\",\"uuid\":\"t2k-exit\",\"type\":\"button\",\"action\":\"exit_session\","
+        "\"rect\":{\"x\":0.3,\"y\":0.2,\"w\":0.1,\"h\":0.1}},"
+        "{\"id\":\"custom\",\"uuid\":\"custom-exit\",\"type\":\"button\",\"action\":\"exit_session\","
+        "\"rect\":{\"x\":0.5,\"y\":0.2,\"w\":0.1,\"h\":0.1}}]}]}}}";
+    CHECK(t2k_config_parse(legacy_menu, &defcfg, err, sizeof(err)) == 0, "legacy menu: %s", err);
+    const struct t2k_control *menu = find_ctl(&defcfg, 0, "main", "copy");
+    CHECK(!menu, "legacy copied menu replaced by a session icon");
+    c = find_ctl(&defcfg, 0, "gui", "custom");
+    CHECK(defcfg.orientations[0].n_controls == 1 && c && c->local_index == 0 &&
+          c->visibility == T2K_GUI_ONLY && !strcmp(c->action_name, "exit_session"),
+          "remove old stock shortcuts only and reindex the remaining GUI controls");
+    t2k_config_free(&defcfg);
+}
+
+static void test_semantics_and_multipad_outputs(void)
+{
+    char err[512] = "";
+    struct t2k_config cfg;
+    const char *layout =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":["
+        "{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\",\"primary\":true},"
+        "{\"id\":\"pad1\",\"type\":\"ps5\",\"backend\":\"usbip\",\"experimental\":true}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":["
+        "{\"id\":\"a\",\"uuid\":\"u1\",\"type\":\"button\",\"rect\":{\"x\":0.1,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad0\",\"semantic\":\"south\"}},"
+        "{\"id\":\"tp\",\"uuid\":\"u2\",\"type\":\"button\",\"rect\":{\"x\":0.3,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad1\",\"semantic\":\"touchpad_click\"}},"
+        "{\"id\":\"mic\",\"uuid\":\"u3\",\"type\":\"button\",\"rect\":{\"x\":0.5,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"bind\":{\"device\":\"pad1\",\"semantic\":\"mic_mute\"}}]}]}}}";
+    CHECK(t2k_config_parse(layout, &cfg, err, sizeof(err)) == 0, "multi-pad layout parse: %s", err);
+    const struct t2k_control *c = find_ctl(&cfg, 0, "main", "tp");
+    CHECK(c && c->action.kind == ACT_PAD_KEY && c->action.key_code == BTN_TOUCH &&
+          c->action.pad_index == 1, "touchpad_click semantic resolved to pad1");
+    c = find_ctl(&cfg, 0, "main", "mic");
+    CHECK(c && c->action.kind == ACT_PAD_KEY && c->action.key_code == KEY_MICMUTE,
+          "mic_mute semantic resolved");
+
+    struct t2k_outputs out;
+    CHECK(t2k_outputs_open_cfg(&out, &cfg, NULL, true, err, sizeof(err)) == 0,
+          "multi-pad record outputs open: %s", err);
+    CHECK(out.n_pads == 2 && out.pads[1].backend == T2K_PAD_BACKEND_USBIP &&
+          strcmp(out.pads[1].type, "ps5") == 0, "record outputs configure pad1 as PS5 USBIP");
+    const struct t2k_control *a = find_ctl(&cfg, 0, "main", "a");
+    const struct t2k_control *tp = find_ctl(&cfg, 0, "main", "tp");
+    t2k_outputs_acquire(&out, &a->action);
+    t2k_outputs_acquire(&out, &tp->action);
+    CHECK(count_rec(&out, 1, EV_KEY, BTN_SOUTH, 1, 0) == 1, "pad0 record uses dev=1");
+    CHECK(count_rec(&out, 3, EV_KEY, BTN_TOUCH, 1, 0) == 1, "pad1 record uses dev=3");
+    t2k_outputs_release(&out, &a->action);
+    t2k_outputs_release(&out, &tp->action);
+    CHECK(count_rec(&out, 1, EV_KEY, BTN_SOUTH, 0, 0) == 1, "pad0 release recorded");
+    CHECK(count_rec(&out, 3, EV_KEY, BTN_TOUCH, 0, 0) == 1, "pad1 release recorded");
+    CHECK(t2k_outputs_healthy(&out), "record outputs healthy");
+    t2k_outputs_close(&out);
+    t2k_config_free(&cfg);
 }
 
 static void test_button_refcount_and_slip(void)
@@ -352,6 +590,12 @@ static void test_joystick_dpad(void)
     touch_up(&e, 1, t + 25);
     CHECK(count_rec(&e.out, 1, EV_ABS, ABS_X, 0, mark2) == 0, "second finger does not take over active stick");
     touch_up(&e, 0, t + 30);
+    t2k_input_tick(&e.in, t + 30);
+    t2k_input_tick(&e.in, t + 30 + 40);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) != 0 &&
+          last_rec_value(&e.out, 1, EV_ABS, ABS_Y, mark) != 0,
+          "stick release eases through intermediate value");
+    t2k_input_tick(&e.in, t + 30 + 200);
     CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) == 0 &&
           last_rec_value(&e.out, 1, EV_ABS, ABS_Y, mark) == 0, "stick release neutral");
 
@@ -443,12 +687,192 @@ static void test_touchpad_mouse(void)
     env_free(&e);
 }
 
+static void test_touchscreen_blocked_mode(void)
+{
+    enum t2k_touch_mode m = T2K_TOUCHPAD;
+    CHECK(t2k_parse_touch_mode("touchscreen_blocked", &m) == 0 &&
+          m == T2K_TOUCHSCREEN_BLOCKED, "parse touchscreen_blocked token");
+    CHECK(strcmp(t2k_touch_mode_name(T2K_TOUCHSCREEN_BLOCKED), "touchscreen_blocked") == 0,
+          "touchscreen_blocked mode name round-trips");
+    CHECK(t2k_parse_touch_mode("bogus", &m) < 0, "reject unknown touch mode");
+
+    char err[256] = "";
+    struct t2k_config bcfg;
+    const char *blocked_json =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"touch_mode\":\"touchscreen_blocked\","
+        "\"controllers\":[{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":[]}]}}}";
+    CHECK(t2k_config_parse(blocked_json, &bcfg, err, sizeof(err)) == 0 &&
+          bcfg.touch_mode == T2K_TOUCHSCREEN_BLOCKED,
+          "layout parses touch_mode=touchscreen_blocked (%s)", err);
+    t2k_config_free(&bcfg);
+
+    struct test_env e;
+    env_init(&e, test_layout_json, 1000, 500, false);
+    e.cfg.touch_mode = T2K_TOUCHSCREEN_BLOCKED;
+    uint64_t t = 12000;
+    bool ok = false;
+    struct t2k_snap snap;
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    const struct t2k_control *menu = t2k_input_control_at(&e.in, 500, 22);
+    CHECK(menu && menu == snap.menu.cfg && menu->draggable && !strcmp(menu->action_name, "open_menu"),
+          "session icon is centered above the controls without a layout entry");
+    CHECK(!t2k_input_control_at(&e.in, 500, 44), "touches below the icon remain outside");
+    t2k_input_set_camera(&e.in, true);
+    CHECK(t2k_input_control_at(&e.in, 500, 22) == menu, "menu also works in camera");
+    t2k_input_set_camera(&e.in, false);
+    /* Empty area is swallowed: no touchpad worker routing. */
+    touch_down(&e, 0, 500, 120, 100, 1000, 500, t);
+    struct te_msg msg = read_tp_msg(&e, &ok);
+    CHECK(!ok, "touchscreen_blocked: empty-area touch down not routed to touchpad");
+    touch_move(&e, 0, 560, 150, 1000, 500, t + 2);
+    msg = read_tp_msg(&e, &ok);
+    CHECK(!ok, "touchscreen_blocked: empty-area touch move not routed to touchpad");
+    touch_up(&e, 0, t + 3);
+    msg = read_tp_msg(&e, &ok);
+    CHECK(!ok, "touchscreen_blocked: empty-area touch up sends nothing");
+
+    /* A dedicated PAD is a control even when the surrounding area is blocked. */
+    touch_down(&e, 9, 410, 370, 104, 1000, 500, t + 4);
+    msg = read_tp_msg(&e, &ok);
+    CHECK(ok && msg.type == TE_MSG_SLOT_DOWN, "mode 3: dedicated PAD down");
+    int pad_slot = msg.slot;
+    touch_move(&e, 9, 430, 375, 1000, 500, t + 6);
+    msg = read_tp_msg(&e, &ok);
+    CHECK(ok && msg.type == TE_MSG_SLOT_MOVE && msg.slot == pad_slot, "mode 3: dedicated PAD motion");
+    touch_up(&e, 9, t + 7);
+    msg = read_tp_msg(&e, &ok);
+    CHECK(ok && msg.type == TE_MSG_SLOT_UP && msg.slot == pad_slot, "mode 3: dedicated PAD up");
+
+    /* Controls still work normally. */
+    int mark = e.out.nrec;
+    touch_down(&e, 1, 850, 350, 101, 1000, 500, t + 10);
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 1, mark) == 1,
+          "touchscreen_blocked: A button still active");
+    touch_up(&e, 1, t + 12);
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 0, mark) == 1,
+          "touchscreen_blocked: A button release still active");
+
+    mark = e.out.nrec;
+    touch_down(&e, 2, 95, 350, 102, 1000, 500, t + 20);
+    touch_move(&e, 2, 95 + 60, 350, 1000, 500, t + 21);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) > 10000,
+          "touchscreen_blocked: left stick still works");
+    touch_up(&e, 2, t + 23);
+    t2k_input_tick(&e.in, t + 23);
+    t2k_input_tick(&e.in, t + 23 + 200);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) == 0,
+          "touchscreen_blocked: left stick release centres");
+
+    mark = e.out.nrec;
+    touch_down(&e, 3, 600, 300, 103, 1000, 500, t + 30); /* right stick center */
+    touch_move(&e, 3, 600 - 40, 300 - 20, 1000, 500, t + 31);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_RX, mark) < -10000 &&
+          last_rec_value(&e.out, 1, EV_ABS, ABS_RY, mark) < -10000,
+          "touchscreen_blocked: right stick still works");
+    touch_up(&e, 3, t + 33);
+    t2k_input_tick(&e.in, t + 33);
+    t2k_input_tick(&e.in, t + 33 + 200);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_RX, mark) == 0 &&
+          last_rec_value(&e.out, 1, EV_ABS, ABS_RY, mark) == 0,
+          "touchscreen_blocked: right stick release centres");
+
+    mark = e.out.nrec;
+    touch_down(&e, 1, 850, 350, 110, 1000, 500, t + 300);
+    touch_down(&e, 2, 95, 350, 111, 1000, 500, t + 301);
+    touch_move(&e, 2, 155, 350, 1000, 500, t + 302);
+    t2k_input_toggle_controls(&e.in);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(snap.controls_hidden && !snap.n_controls && snap.menu.cfg,
+          "hidden layout leaves just the session menu icon when no fixed GUI key exists");
+    CHECK(t2k_input_control_at(&e.in, 500, 22) == snap.menu.cfg &&
+          !t2k_input_control_at(&e.in, 850, 350), "menu remains hit while hidden");
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 0, mark) == 1 &&
+          last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) == 0,
+          "hide releases button and recenters stick");
+    touch_up(&e, 1, t + 303);
+    touch_up(&e, 2, t + 304);
+    touch_down(&e, 3, 850, 350, 112, 1000, 500, t + 310);
+    touch_up(&e, 3, t + 311);
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 1, mark) == 1, "hidden button stays inert");
+    t2k_input_toggle_controls(&e.in);
+    CHECK(t2k_input_control_at(&e.in, 850, 350), "visibility toggle restores buttons");
+    t2k_state_move_menu(&e.state, 1, 1);
+    t2k_state_set_screen(&e.state, &e.cfg, 500, 1000);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(snap.menu.rx >= 0 && snap.menu.ry >= 0 &&
+          snap.menu.rx + snap.menu.rw <= 500.001 &&
+          snap.menu.ry + snap.menu.rh <= 1000.001,
+          "dragged menu remains on screen after rotation");
+    env_free(&e);
+}
+
+static void test_fixed_gui_key(void)
+{
+    char err[512] = "";
+    struct t2k_config cfg;
+    const char *layout =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,\"controllers\":[],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\","
+        "\"visible_when\":\"always\",\"controls\":["
+        "{\"id\":\"gui\",\"uuid\":\"u-gui\",\"type\":\"button\",\"label\":\"GUI\","
+        "\"rect\":{\"x\":0.9,\"y\":0.02,\"w\":0.064,\"h\":0.064},"
+        "\"action\":\"toggle_gui\",\"corners\":9,\"draggable\":true,\"visible_when\":\"always\"}]}]}}}";
+    CHECK(t2k_config_parse(layout, &cfg, err, sizeof(err)) == 0, "fixed GUI layout parses: %s", err);
+    const struct t2k_control *gui = find_ctl(&cfg, 0, "main", "gui");
+    CHECK(gui && !strcmp(gui->action_name, "toggle_gui") && gui->has_corners &&
+          gui->corners == 15 && !gui->draggable && !strcmp(gui->label, "GUI"),
+          "fixed GUI key forces four rounded corners and non-draggable");
+    t2k_config_free(&cfg);
+    struct test_env e;
+    env_init(&e, layout, 1000, 500, false);
+    gui = find_ctl(&e.cfg, 0, "main", "gui");
+    struct t2k_snap snap;
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(snap.n_controls == 1 && snap.ctls[0].cfg == gui, "fixed GUI key is drawn");
+    t2k_input_toggle_controls(&e.in);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(snap.controls_hidden && snap.n_controls == 1 && snap.ctls[0].cfg == gui &&
+          t2k_input_control_at(&e.in, 910, 20) == gui,
+          "fixed GUI key stays visible and hittable while controls are hidden");
+    t2k_input_toggle_controls(&e.in);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(!snap.controls_hidden && snap.n_controls == 1, "fixed GUI key restores controls");
+    t2k_state_move_menu(&e.state, 0.2, 0.8);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(fabs(snap.menu.rx - 200.0) < 0.1 && fabs(snap.menu.ry - 400.0) < 0.1 &&
+          fabs(snap.ctls[0].rx - gui->rect.x * 1000.0) < 0.01,
+          "menu and fixed GUI key have independent positions");
+    env_free(&e);
+}
+
 static void test_keyboard_combo(void)
 {
     struct test_env e;
     env_init(&e, test_layout_json, 1000, 500, false);
     uint64_t t = 4000;
     int mark = e.out.nrec;
+    CHECK(!t2k_input_send_keys(&e.in, "exit_session", 100), "menu only accepts keys");
+    CHECK(!t2k_input_send_keys(&e.in, "combo:c+c", 100), "reject duplicate keys");
+    CHECK(t2k_input_send_keys(&e.in, "escape", 100), "menu single");
+    CHECK(t2k_input_tick(&e.in, 110) == 135, "menu release deadline");
+    t2k_input_tick(&e.in, 135);
+    CHECK(count_rec(&e.out, 0, EV_KEY, KEY_ESC, 1, mark) == 1 &&
+          count_rec(&e.out, 0, EV_KEY, KEY_ESC, 0, mark) == 1, "menu single tap once");
+    CHECK(t2k_input_send_keys(&e.in, "combo:left_ctrl+c", 200), "send menu combo");
+    CHECK(t2k_input_tick(&e.in, 220) == 230, "menu uses layout combo delay");
+    CHECK(t2k_input_tick(&e.in, 230) == 265, "menu chord held after final press");
+    t2k_input_tick(&e.in, 265);
+    int up = find_rec_index(&e.out, 0, EV_KEY, KEY_C, 0, mark);
+    CHECK(up >= 0 && find_rec_index(&e.out, 0, EV_KEY, KEY_LEFTCTRL, 0, mark) > up,
+          "menu reverse release");
+    mark = e.out.nrec;
+    CHECK(t2k_input_send_keys(&e.in, "combo:left_alt+tab", 300), "menu cancel setup");
+    t2k_input_release_controls(&e.in);
+    t2k_input_tick(&e.in, 500);
+    CHECK(count_rec(&e.out, 0, EV_KEY, KEY_LEFTALT, 0, mark) == 1 &&
+          count_rec(&e.out, 0, EV_KEY, KEY_TAB, 1, mark) == 0, "cancel on focus loss");
+    mark = e.out.nrec;
     /* k rect px x=100..200 y=50..100 */
     touch_down(&e, 0, 125, 75, 40, 1000, 500, t);
     CHECK(count_rec(&e.out, 0, EV_KEY, KEY_SPACE, 1, mark) == 1, "keyboard space press");
@@ -491,6 +915,22 @@ static void test_multitouch_concurrent(void)
     env_init(&e, test_layout_json, 1000, 500, false);
     uint64_t t = 7000;
     int mark = e.out.nrec;
+    touch_down(&e, 0, 95, 350, 48, 1000, 500, t - 500);
+    touch_down(&e, 1, 600, 300, 49, 1000, 500, t - 499);
+    touch_move(&e, 0, 170, 350, 1000, 500, t - 498);
+    touch_move(&e, 1, 600, 250, 1000, 500, t - 497);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) > 32000 &&
+          last_rec_value(&e.out, 1, EV_ABS, ABS_RY, mark) < -32000,
+          "both sticks move independently");
+    mark = e.out.nrec;
+    touch_up(&e, 0, t - 496);
+    t2k_input_tick(&e.in, t - 495);
+    t2k_input_tick(&e.in, t - 310);
+    CHECK(rec_axis(&e.out, 1, EV_ABS, ABS_RY, mark) == 0, "left release preserves right");
+    touch_up(&e, 1, t - 300);
+    t2k_input_tick(&e.in, t - 299);
+    t2k_input_tick(&e.in, t - 100);
+    mark = e.out.nrec;
     /* slot0 stick, slot1 A, slot2 touchpad, slot3 keyboard, slot4 mouse */
     touch_down(&e, 0, 95, 350, 50, 1000, 500, t);
     touch_move(&e, 0, 95 + 75, 350, 1000, 500, t + 1);
@@ -510,7 +950,7 @@ static void test_multitouch_concurrent(void)
         if (!ok) break;
         if (m.type == TE_MSG_SLOT_DOWN && m.slot == 2) tp_down++;
     }
-    CHECK(tp_down == 1, "concurrent touchpad down routed");
+    CHECK(tp_down == 1, "concurrent stick allows touchpad down");
 
     /* move stick while others held */
     touch_move(&e, 0, 95, 350 - 75, 1000, 500, t + 10);
@@ -525,6 +965,8 @@ static void test_multitouch_concurrent(void)
     touch_up(&e, 4, t + 22);
     touch_up(&e, 2, t + 23);
     touch_up(&e, 0, t + 24);
+    t2k_input_tick(&e.in, t + 24);
+    t2k_input_tick(&e.in, t + 24 + 200);
     CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 0, mark) == 1, "A released");
     CHECK(count_rec(&e.out, 0, EV_KEY, KEY_SPACE, 0, mark) == 1, "keyboard released");
     CHECK(count_rec(&e.out, 2, EV_KEY, BTN_LEFT, 0, mark) == 1, "mouse released");
@@ -537,7 +979,122 @@ static void test_multitouch_concurrent(void)
         if (!ok) break;
         if (m.type == TE_MSG_SLOT_UP && m.slot == 2) tp_up++;
     }
-    CHECK(tp_up == 1, "touchpad up routed");
+    CHECK(tp_up == 1, "concurrent touchpad sends slot up");
+    env_free(&e);
+}
+
+static void test_touchpad_with_sticks(void)
+{
+    struct test_env e;
+    env_init(&e, test_layout_json, 1000, 500, false);
+    uint64_t t = 9000;
+    bool ok = false;
+    struct te_msg m;
+
+    /* Baseline: empty-area touchpad slide works without a stick held. */
+    touch_down(&e, 7, 500, 120, 70, 1000, 500, t);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "baseline bg touchpad down routed");
+    int bg = m.slot;
+    touch_move(&e, 7, 540, 140, 1000, 500, t + 2);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg, "baseline bg touchpad move routed");
+    touch_up(&e, 7, t + 3);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "baseline bg touchpad up routed");
+
+    /* Active slide keeps working when left stick goes down. */
+    touch_down(&e, 7, 500, 120, 71, 1000, 500, t + 4);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "second baseline bg down routed");
+    bg = m.slot;
+    touch_down(&e, 0, 95, 350, 72, 1000, 500, t + 6); /* left stick */
+    m = read_tp_msg(&e, &ok);
+    CHECK(!ok, "left stick down does not cancel active bg touchpad slide");
+    touch_move(&e, 7, 580, 150, 1000, 500, t + 8);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg,
+          "left stick active allows existing bg touchpad move");
+    touch_up(&e, 7, t + 9);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg,
+          "left stick active allows bg touchpad up");
+
+    /* New empty-area touch while stick held also works. */
+    touch_down(&e, 8, 500, 120, 73, 1000, 500, t + 10);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "left stick active allows new bg touchpad down");
+    bg = m.slot;
+    touch_move(&e, 8, 560, 150, 1000, 500, t + 12);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg, "left stick active allows new bg touchpad move");
+    touch_up(&e, 8, t + 13);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "left stick active allows new bg touchpad up");
+
+    /* Dedicated touchpad control also works while stick held. */
+    touch_down(&e, 9, 410, 370, 74, 1000, 500, t + 14);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "left stick active allows dedicated touchpad down");
+    bg = m.slot;
+    touch_up(&e, 9, t + 15);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "left stick active allows dedicated touchpad up");
+
+    /* Releasing the stick keeps touchpad sliding working. */
+    touch_up(&e, 0, t + 16);
+    touch_down(&e, 8, 500, 120, 75, 1000, 500, t + 18);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "bg touchpad works after left stick release");
+    bg = m.slot;
+    touch_move(&e, 8, 550, 145, 1000, 500, t + 20);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg, "bg touchpad move works after left stick release");
+    touch_up(&e, 8, t + 21);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "bg touchpad up works after left stick release");
+
+    /* Right stick also coexists with touchpad sliding. */
+    touch_down(&e, 1, 600, 300, 76, 1000, 500, t + 24); /* right stick */
+    touch_down(&e, 2, 500, 120, 77, 1000, 500, t + 26);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "right stick active allows bg touchpad down");
+    bg = m.slot;
+    touch_move(&e, 2, 560, 150, 1000, 500, t + 28);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg, "right stick active allows bg touchpad move");
+    touch_up(&e, 2, t + 29);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "right stick active allows bg touchpad up");
+    touch_up(&e, 1, t + 30);
+
+    /* D-pad is not a left/right stick: it must not suppress touchpad slide. */
+    touch_down(&e, 3, 350, 300, 78, 1000, 500, t + 32); /* dpad center */
+    touch_down(&e, 4, 500, 120, 79, 1000, 500, t + 34);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "dpad active does not suppress touchpad down");
+    bg = m.slot;
+    touch_move(&e, 4, 550, 145, 1000, 500, t + 36);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg, "dpad active does not suppress touchpad move");
+    touch_up(&e, 4, t + 37);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "dpad active touchpad up routed");
+    touch_up(&e, 3, t + 38);
+
+    /* Face buttons must not suppress touchpad slide either. */
+    touch_down(&e, 5, 850, 350, 80, 1000, 500, t + 40); /* A button */
+    touch_down(&e, 6, 500, 120, 81, 1000, 500, t + 42);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "face button active does not suppress touchpad down");
+    bg = m.slot;
+    touch_move(&e, 6, 550, 145, 1000, 500, t + 44);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg, "face button active does not suppress touchpad move");
+    touch_up(&e, 6, t + 45);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg, "face button active touchpad up routed");
+    touch_up(&e, 5, t + 46);
     env_free(&e);
 }
 
@@ -645,8 +1202,6 @@ static void test_output_trigger_hat_and_release_all(void)
     touch_down(&e, 0, 850, 350, 90, 1000, 500, t);       /* A */
     touch_down(&e, 1, 125, 75, 91, 1000, 500, t + 1);    /* space */
     touch_down(&e, 2, 625, 75, 92, 1000, 500, t + 2);    /* mouse left */
-    touch_down(&e, 3, 95, 350, 93, 1000, 500, t + 3);    /* stick */
-    touch_move(&e, 3, 95 + 75, 350, 1000, 500, t + 4);
     touch_down(&e, 4, 350, 300, 94, 1000, 500, t + 5);   /* dpad */
     touch_move(&e, 4, 390, 300, 1000, 500, t + 6);
     touch_down(&e, 5, 410, 370, 95, 1000, 500, t + 7);   /* touchpad */
@@ -654,16 +1209,29 @@ static void test_output_trigger_hat_and_release_all(void)
     CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 0, mark) == 1, "release_all releases A");
     CHECK(count_rec(&e.out, 0, EV_KEY, KEY_SPACE, 0, mark) == 1, "release_all releases space");
     CHECK(count_rec(&e.out, 2, EV_KEY, BTN_LEFT, 0, mark) == 1, "release_all releases mouse");
-    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, mark) == 0, "release_all neutral stick X");
     CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_HAT0X, mark) == 0, "release_all neutral hat X");
     bool ok = false;
     int cancel = 0;
     while (true) {
         struct te_msg m = read_tp_msg(&e, &ok);
         if (!ok) break;
-        if (m.type == TE_MSG_SLOT_CANCEL && m.slot == 5) cancel++;
+        if (m.type == TE_MSG_SLOT_CANCEL) cancel++;
     }
     CHECK(cancel == 1, "release_all sends touchpad cancel");
+    /* stick release_all must centre axes */
+    int stick_mark = e.out.nrec;
+    touch_down(&e, 3, 95, 350, 93, 1000, 500, t + 20);
+    touch_move(&e, 3, 95 + 75, 350, 1000, 500, t + 21);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, stick_mark) > 32000, "stick active before release_all");
+    t2k_input_release_all(&e.in);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, stick_mark) > 0,
+          "release_all starts stick return from current value");
+    t2k_input_tick(&e.in, t + 40);
+    t2k_input_tick(&e.in, t + 80);
+    int mid_x = last_rec_value(&e.out, 1, EV_ABS, ABS_X, stick_mark);
+    CHECK(mid_x > 0 && mid_x < 32000, "release_all eases stick mid (%d)", mid_x);
+    t2k_input_tick(&e.in, t + 40 + 120);
+    CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_X, stick_mark) == 0, "release_all neutral stick X");
     CHECK(e.state.orients[0].ctls[0].active_count == 0 && e.state.orients[0].ctls[0].press_count == 0,
           "release_all resets visual state");
     /* release_all again should not emit duplicate releases */
@@ -691,6 +1259,45 @@ static void test_output_trigger_hat_and_release_all(void)
     CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_HAT0X, mark) == -1, "dpad_left hat X=-1");
     touch_up(&e, 1, 11015);
     CHECK(last_rec_value(&e.out, 1, EV_ABS, ABS_HAT0X, mark) == 0, "dpad_left hat X=0 on release");
+    env_free(&e);
+}
+
+static void test_focus_release_preserves_touchpad(void)
+{
+    struct test_env e;
+    env_init(&e, test_layout_json, 1000, 500, false);
+    uint64_t t = 12000;
+    bool ok = false;
+    int mark = e.out.nrec;
+
+    /* Hold a gamepad button and an empty-area touchpad slide together. */
+    touch_down(&e, 0, 850, 350, 80, 1000, 500, t);       /* A */
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 1, mark) == 1,
+          "focus release setup presses A");
+    touch_down(&e, 1, 500, 120, 81, 1000, 500, t + 1);   /* empty-area touchpad */
+    struct te_msg m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_DOWN, "focus release setup starts bg touchpad");
+    int bg = m.slot;
+
+    int rel_mark = e.out.nrec;
+    t2k_input_release_controls(&e.in);
+    CHECK(count_rec(&e.out, 1, EV_KEY, BTN_SOUTH, 0, rel_mark) == 1,
+          "focus release releases held gamepad button");
+    m = read_tp_msg(&e, &ok);
+    CHECK(!ok, "focus release does not cancel active bg touchpad slot");
+
+    /* Ongoing empty-area swipe must keep producing worker move events. */
+    touch_move(&e, 1, 540, 140, 1000, 500, t + 2);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_MOVE && m.slot == bg,
+          "focus release preserves active bg touchpad move");
+    touch_up(&e, 1, t + 3);
+    m = read_tp_msg(&e, &ok);
+    CHECK(ok && m.type == TE_MSG_SLOT_UP && m.slot == bg,
+          "focus release preserves active bg touchpad up");
+    CHECK(e.state.orients[0].ctls[0].active_count == 0 &&
+          e.state.orients[0].ctls[0].press_count == 0,
+          "focus release still clears control visual state");
     env_free(&e);
 }
 
@@ -731,13 +1338,30 @@ static void test_renderer(void)
     uint32_t *px = calloc((size_t)snap.w * snap.h, sizeof(uint32_t));
     CHECK(px != NULL, "render alloc");
     t2k_render_frame(&snap, px, snap.w, snap.h);
+    uint32_t *fresh = calloc((size_t)snap.w * snap.h, sizeof(*fresh));
+    CHECK(fresh != NULL, "fresh overlay allocation");
+    if (fresh) {
+        t2k_render_frame_on_clear_buffer(&snap, fresh, snap.w, snap.h);
+        CHECK(memcmp(fresh, px, (size_t)snap.w * snap.h * sizeof(*px)) == 0,
+              "fresh overlay matches explicitly cleared frame");
+        free(fresh);
+    }
+    /* The fixed icon stays visible even with no layout controls and no fonts. */
+    int count = snap.n_controls;
+    snap.n_controls = 0;
+    t2k_render_frame(&snap, px, snap.w, snap.h);
+    CHECK((px[18 * snap.w + 500] & 255) > 220 && (px[22 * snap.w + 500] & 255) > 220 &&
+          (px[26 * snap.w + 500] & 255) > 220 && (px[20 * snap.w + 500] & 255) < 120,
+          "menu icon has three white strokes on a dark plate");
+    snap.n_controls = count;
+    t2k_render_frame(&snap, px, snap.w, snap.h);
     /* background transparent at empty spot */
     CHECK((px[5 * snap.w + 5] >> 24) == 0, "overlay background transparent");
-    /* A button (rect px 800..900 x 300..400) drawn as character glyph only */
+    /* A button (rect px 800..900 x 300..400) drawn with a grey plate */
     int a_pixels = rect_nonzero(px, snap.w, snap.h, 800, 300, 100, 100);
     CHECK(a_pixels > 50, "button A glyph drawn (%d px)", a_pixels);
-    /* button background is transparent: corner far from glyph must be clear */
-    CHECK((px[305 * snap.w + 805] >> 24) == 0, "button A has no background box");
+    uint32_t idle = px[320 * snap.w + 820];
+    CHECK(idle == 0x7a1f1f1fu, "idle button has a grey translucent plate");
     uint64_t a_before = rect_sig(px, snap.w, snap.h, 800, 300, 100, 100);
     /* joystick center (95,350) drawn as circle */
     CHECK(rect_nonzero(px, snap.w, snap.h, 20, 250, 150, 200) > 5000, "joystick circle drawn");
@@ -748,13 +1372,29 @@ static void test_renderer(void)
     t2k_state_snapshot(&e.state, &e.cfg, &snap);
     t2k_render_frame(&snap, px, snap.w, snap.h);
     uint64_t a_after = rect_sig(px, snap.w, snap.h, 800, 300, 100, 100);
-    CHECK(a_after != a_before, "pressed button changes rendered glyph color");
-    /* pressed feedback: glow panel lights up; idle corner was transparent */
-    CHECK((px[320 * snap.w + 820] >> 24) > 10, "pressed button lights up glow background");
+    CHECK(a_after != a_before, "pressed button changes its background");
+    CHECK(px[320 * snap.w + 820] == 0x57575757u, "pressed plate is translucent white");
     touch_up(&e, 0, 12005);
     t2k_state_snapshot(&e.state, &e.cfg, &snap);
     t2k_render_frame(&snap, px, snap.w, snap.h);
-    CHECK((px[320 * snap.w + 820] >> 24) == 0, "button glow disappears after release");
+    CHECK(px[320 * snap.w + 820] == idle, "button restores its grey plate after release");
+    struct t2k_control *styled = (struct t2k_control *)find_ctl(&e.cfg, 0, "main", "a");
+    CHECK(styled != NULL, "custom style fixture");
+    if (styled) {
+        styled->has_corners = true;
+        styled->corners = 9;
+        styled->bold = false;
+        styled->italic = true;
+        styled->text_align = -1;
+        t2k_render_frame(&snap, px, snap.w, snap.h);
+        CHECK(px[302 * snap.w + 802] == 0 && px[302 * snap.w + 897] != 0 &&
+              px[397 * snap.w + 802] == 0 && px[397 * snap.w + 897] != 0,
+              "independent left rounded corners");
+        styled->has_corners = false;
+        styled->bold = true;
+        styled->italic = false;
+        styled->text_align = 0;
+    }
     /* switch gui layer -> resume glyph drawn */
     touch_down(&e, 1, 825, 75, 111, 1000, 500, 12010);
     touch_up(&e, 1, 12015);
@@ -831,7 +1471,7 @@ static void test_backend_selection(void)
     struct t2k_probe_result pr;
     memset(&pr, 0, sizeof(pr));
 
-    /* Hyprland/Sway-like native capabilities: layer-shell + wlr virtual pointer. */
+    /* Generic layer-shell compositor with virtual pointer support. */
     pr.layer_shell_available = true;
     pr.layer_shell_has_required = true;
     pr.virtual_pointer_available = true;
@@ -840,50 +1480,312 @@ static void test_backend_selection(void)
           "auto selects native when layer-shell and virtual pointer are available");
     CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
           "explicit native accepted with virtual pointer");
+    CHECK(t2k_select_backend(T2K_BACKEND_SWAY, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
+          "explicit sway rejected without a Sway IPC socket");
+
+    /* Running under Sway: Sway is an explicit opt-in backend, not the default. */
+    pr.sway_available = true;
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
+          "auto keeps the default native backend on Sway unless sway is requested");
+    CHECK(t2k_select_backend(T2K_BACKEND_SWAY, &pr, reason, sizeof(reason)) == T2K_BACKEND_SWAY,
+          "explicit sway accepted on Sway");
+    CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_NATIVE,
+          "explicit native accepted on Sway");
 
     /* KWin-like: layer-shell exists but no zwlr_virtual_pointer_manager_v1. */
     pr.virtual_pointer_available = false;
-    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_LABWC,
-          "auto falls back to nested_labwc without virtual pointer");
     CHECK(t2k_select_backend(T2K_BACKEND_NATIVE, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
           "explicit native rejected without virtual pointer");
     CHECK(strstr(reason, "zwlr_virtual_pointer_manager_v1") != NULL,
           "native rejection mentions missing virtual pointer: %s", reason);
+    CHECK(strstr(reason, "sway") == NULL && strstr(reason, "nested_labwc") != NULL,
+          "native rejection suggests nested_labwc only: %s", reason);
 
-    /* Same KWin-like case without labwc: explicit nested_gamescope still available. */
-    pr.labwc_installed = false;
-    pr.gamescope_installed = true;
-    pr.gamescope_meets_min = true;
-    strcpy(pr.gamescope_version, "3.17.2");
-    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_GAMESCOPE,
-          "auto falls back to nested_gamescope when labwc missing");
-
-    /* No fallback installed: unavailable with virtual pointer reason. */
-    pr.gamescope_installed = false;
+    pr.labwc_installed = true;
+#ifdef T2K_ENABLE_NESTED_LABWC
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_LABWC,
+          "auto selects nested_labwc when native is unavailable");
+#else
     CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
-          "auto unavailable without usable fallback");
+          "auto unavailable without virtual pointer when nested_labwc is disabled");
     CHECK(strstr(reason, "zwlr_virtual_pointer_manager_v1") != NULL,
           "auto failure reason mentions missing virtual pointer: %s", reason);
+#endif
 
-    /* GNOME-like: no layer-shell, labwc available. */
+#ifdef T2K_ENABLE_NESTED_LABWC
+    pr.labwc_installed = true;
+    CHECK(t2k_select_backend(T2K_BACKEND_NESTED_LABWC, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_LABWC,
+          "explicit nested_labwc accepted when installed");
+    pr.labwc_installed = false;
+    CHECK(t2k_select_backend(T2K_BACKEND_NESTED_LABWC, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE &&
+          strstr(reason, "labwc executable not found") != NULL &&
+          strstr(reason, "sway") == NULL,
+          "explicit nested_labwc errors when labwc is missing: %s", reason);
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE &&
+          strstr(reason, "install labwc") != NULL && strstr(reason, "sway") == NULL,
+          "auto unavailable when labwc is missing mentions labwc only: %s", reason);
+#else
+    CHECK(t2k_select_backend(T2K_BACKEND_NESTED_LABWC, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE &&
+          strstr(reason, "disabled") != NULL,
+          "nested_labwc reports unavailable when disabled at build time: %s", reason);
+#endif
+
+    /* GNOME-like: no layer-shell. */
     memset(&pr, 0, sizeof(pr));
+#ifdef T2K_ENABLE_NESTED_LABWC
     pr.labwc_installed = true;
     CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_NESTED_LABWC,
           "auto selects nested_labwc without layer-shell");
+#else
+    CHECK(t2k_select_backend(T2K_BACKEND_AUTO, &pr, reason, sizeof(reason)) == T2K_BACKEND_UNAVAILABLE,
+          "auto unavailable without layer-shell when nested_labwc is disabled");
+#endif
+
+    enum t2k_backend removed = T2K_BACKEND_AUTO;
+    CHECK(t2k_parse_backend("nested_sway", &removed) < 0,
+          "removed nested_sway backend is rejected");
+}
+
+static void test_pointer_options(void)
+{
+    const char *layout =
+        "{\"version\":1,\"cursor_idle_hide_ms\":0,\"touchscreen_hide_cursor\":false,\"touchpad\":{\"tap_to_cli"
+        "ck\":false,\"double_tap_right_click\":true,\"two_finger_right_click\":false,\"tap_drag\":false,\"dou"
+        "ble_tap_ms\":290},\"gestures\":{\"enabled\":true,\"gui\":{\"tap\":\"left\",\"hold\":\"none\"},\"windows\":[{\""
+        "app_id\":\"minecraft\",\"camera\":{\"tap\":\"right\",\"hold\":\"left\",\"hold_ms\":280},\"gui\":{\"enabled\":fa"
+        "lse}},{\"title\":\"Settings\",\"gui\":{\"tap\":\"right\",\"hold\":\"left\"}}]},\"controllers\":[{\"id\":\"kbd\","
+        "\"type\":\"keyboard\",\"backend\":\"uinput\"}],\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\""
+        "uuid\":\"l\",\"visible_when\":\"always\",\"controls\":[{\"id\":\"walk\",\"uuid\":\"w\",\"type\":\"joystick\",\"vis"
+        "ible_when\":\"camera\",\"rect\":{\"x\":0.03,\"y\":0.4,\"w\":0.4,\"h\":0.4},\"bind\":{\"device\":\"kbd\",\"semant"
+        "ic\":\"wasd\"}},{\"id\":\"jump\",\"uuid\":\"j\",\"type\":\"button\",\"visible_when\":\"gui\",\"rect\":{\"x\":0.03,\""
+        "y\":0.4,\"w\":0.4,\"h\":0.4},\"bind\":{\"device\":\"kbd\",\"semantic\":\"space\"}}]}]}}}";
+    struct test_env e;
+    env_init(&e, layout, 1000, 500, false);
+    struct t2k_pointer_options *p = &e.cfg.pointer;
+    CHECK(!p->cursor_idle_hide_ms && !p->hide_on_touch, "cursor policy");
+    CHECK(!p->tap_to_click && !p->tap_drag && p->double_tap_right_click &&
+          !p->two_finger_right_click && p->double_tap_ms == 290, "tap flags");
+    CHECK(e.cfg.gamepad_controller == -1, "keyboard-only layout");
+    const struct t2k_gesture *g = t2k_gesture_for(p, "minecraft", "", true);
+    CHECK(g && g->tap == BTN_RIGHT && g->hold == BTN_LEFT && g->hold_ms == 280,
+          "camera override");
+    CHECK(!t2k_gesture_for(p, "minecraft", "", false), "disabled GUI override");
+    CHECK(!t2k_gesture_for(p, "other", "", true), "camera mapping must not leak");
+    g = t2k_gesture_for(p, "other", "", false);
+    CHECK(g && g->tap == BTN_LEFT && !g->hold, "global GUI default");
+    g = t2k_gesture_for(p, "other", "Settings", false);
+    CHECK(g && g->tap == BTN_RIGHT && g->hold == BTN_LEFT, "title override");
+    p->gestures_enabled = false;
+    CHECK(!t2k_gesture_for(p, "minecraft", "", true), "gesture master switch");
+
+    uint64_t t = t2k_mono_ms();
+    struct t2k_snap snap;
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(snap.n_controls == 1 && !strcmp(snap.ctls[0].cfg->id, "jump"), "GUI snapshot");
+    touch_down(&e, 0, 110, 300, 1, 1000, 500, t);
+    CHECK(e.out.key_ref[KEY_SPACE] == 1, "GUI key hit");
+    t2k_input_set_camera(&e.in, true);
+    CHECK(e.out.key_ref[KEY_SPACE] == 0, "hidden button released");
+    touch_up(&e, 0, ++t);
+    t2k_state_snapshot(&e.state, &e.cfg, &snap);
+    CHECK(snap.n_controls == 1 && !strcmp(snap.ctls[0].cfg->id, "walk"), "camera snapshot");
+    touch_down(&e, 0, 110, 300, 2, 1000, 500, ++t);
+    touch_move(&e, 0, 110, 296, 1000, 500, ++t);
+    CHECK(!e.out.key_ref[KEY_W] && !e.out.key_ref[KEY_SPACE], "deadzone and hidden key");
+    touch_move(&e, 0, 110, 220, 1000, 500, ++t);
+    CHECK(e.out.key_ref[KEY_W] == 1, "W forward");
+    touch_move(&e, 0, 170, 240, 1000, 500, ++t);
+    CHECK(e.out.key_ref[KEY_W] == 1 && e.out.key_ref[KEY_D] == 1, "W+D diagonal");
+    t2k_outputs_key_press(&e.out, KEY_W);
+    touch_move(&e, 0, 50, 360, 1000, 500, ++t);
+    CHECK(e.out.key_ref[KEY_W] == 1 && !e.out.key_ref[KEY_D] &&
+          e.out.key_ref[KEY_A] && e.out.key_ref[KEY_S], "A+S and shared W");
+    t2k_outputs_key_release(&e.out, KEY_W);
+    touch_move(&e, 0, 110, 300, 1000, 500, ++t);
+    CHECK(!e.out.key_ref[KEY_A] && !e.out.key_ref[KEY_S], "neutral releases keys");
+    touch_move(&e, 0, 180, 300, 1000, 500, ++t);
+    touch_up(&e, 0, ++t);
+    CHECK(!e.out.key_ref[KEY_D], "WASD releases on lift");
+    touch_down(&e, 0, 110, 300, 3, 1000, 500, ++t);
+    touch_move(&e, 0, 110, 220, 1000, 500, ++t);
+    t2k_input_set_camera(&e.in, false);
+    CHECK(!e.out.key_ref[KEY_W] && !e.out.key_ref[KEY_SPACE], "hide without retargeting");
+    env_free(&e);
+
+    const char *bad[] = {
+        "\"cursor_idle_hide_ms\":-1", "\"touchscreen_hide_cursor\":1",
+        "\"touchpad\":{\"double_tap_ms\":10}", "\"gestures\":{\"gui\":{\"tap\":\"bad\"}}",
+        "\"gestures\":{\"windows\":[{}]}", "\"gestures\":{\"windows\":[{\"title\":\"\"}]}"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        char buf[8192], err[256];
+        snprintf(buf, sizeof(buf), "{%s,%s", bad[i], test_layout_json + 1);
+        CHECK(t2k_config_parse(buf, &e.cfg, err, sizeof(err)) < 0, "reject %s", bad[i]);
+    }
+}
+
+
+static void test_touchscreen_bindings_and_mapping(void)
+{
+    char err[256] = "";
+    struct t2k_config cfg;
+    const char *base =
+        "\"schema\":\"touch2key.layout\",\"version\":1,"
+        "\"touch_mode\":\"touchscreen_blocked\","
+        "\"controllers\":[{\"id\":\"pad0\",\"type\":\"xbox\",\"backend\":\"uinput\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"visible_when\":\"always\",\"controls\":[]}]}}";
+    char buf[4096];
+    snprintf(buf, sizeof(buf),
+             "{%s,\"touchscreens\":[{\"device\":\"/dev/input/event5\",\"output\":\"DSI-1\"},"
+             "{\"device\":\"ID_PATH=pci-0000:00:14.0-usb-0:2:1.0\",\"output\":\"HDMI-A-1\"}]}",
+             base);
+    CHECK(t2k_config_parse(buf, &cfg, err, sizeof(err)) == 0,
+          "parse touchscreen output bindings (%s)", err);
+    CHECK(cfg.n_touchscreens == 2 &&
+          !strcmp(cfg.touchscreens[0].device, "/dev/input/event5") &&
+          !strcmp(cfg.touchscreens[0].output, "DSI-1") &&
+          !strcmp(cfg.touchscreens[1].output, "HDMI-A-1"),
+          "touchscreen binding fields preserved");
+    t2k_config_free(&cfg);
+
+    const char *bad_entries[] = {
+        "\"touchscreens\":{}",
+        "\"touchscreens\":[{}]",
+        "\"touchscreens\":[{\"device\":\"event5\"}]",
+        "\"touchscreens\":[{\"output\":\"DSI-1\"}]",
+        "\"touchscreens\":[{\"device\":\"\",\"output\":\"DSI-1\"}]",
+        "\"touchscreens\":[{\"device\":\"event5\",\"output\":\"\"}]",
+        "\"touchscreens\":[{\"device\":\"event5\",\"output\":\"DSI-1\"},"
+        "{\"device\":\"event5\",\"output\":\"HDMI-A-1\"}]"
+    };
+    for (size_t i = 0; i < sizeof(bad_entries) / sizeof(*bad_entries); i++) {
+        snprintf(buf, sizeof(buf), "{%s,%s}", base, bad_entries[i]);
+        CHECK(t2k_config_parse(buf, &cfg, err, sizeof(err)) < 0,
+              "reject invalid touchscreens binding %zu", i);
+    }
+
+#ifdef T2K_HAVE_LIBINPUT
+    double x = 0, y = 0;
+    t2k_touch_iso_map_point(0, 0.25, 0.75, 0, 0, 200, 100,
+                            0, 0, 200, 100, &x, &y);
+    CHECK(fabs(x - 50.0) < 0.001 && fabs(y - 75.0) < 0.001,
+          "touch map normal (%f,%f)", x, y);
+
+    /* Logical output offset in a multi-output layout; overlay local origin
+     * subtracts its own layout offset. */
+    t2k_touch_iso_map_point(0, 0.25, 0.50, 1524, 300, 1920, 1080,
+                            1524, 300, 1920, 1080, &x, &y);
+    CHECK(fabs(x - 480.0) < 0.001 && fabs(y - 540.0) < 0.001,
+          "touch map layout offset (%f,%f)", x, y);
+
+    /* wl_output_transform enum values (Sway IPC names are converted first). */
+    t2k_touch_iso_map_point(1, 0.20, 0.10, 0, 0, 200, 100,
+                            0, 0, 200, 100, &x, &y);
+    CHECK(fabs(x - 180.0) < 0.001 && fabs(y - 20.0) < 0.001,
+          "touch map transform 90 (%f,%f)", x, y);
+    t2k_touch_iso_map_point(2, 0.20, 0.10, 0, 0, 200, 100,
+                            0, 0, 200, 100, &x, &y);
+    CHECK(fabs(x - 160.0) < 0.001 && fabs(y - 90.0) < 0.001,
+          "touch map transform 180 (%f,%f)", x, y);
+    t2k_touch_iso_map_point(3, 0.20, 0.10, 0, 0, 200, 100,
+                            0, 0, 200, 100, &x, &y);
+    CHECK(fabs(x - 20.0) < 0.001 && fabs(y - 80.0) < 0.001,
+          "touch map transform 270 (%f,%f)", x, y);
+    t2k_touch_iso_map_point(5, 0.20, 0.10, 0, 0, 200, 100,
+                            0, 0, 200, 100, &x, &y);
+    CHECK(fabs(x - 20.0) < 0.001 && fabs(y - 20.0) < 0.001,
+          "touch map flipped-90 (%f,%f)", x, y);
+
+    t2k_touch_iso_map_point(0, 0.25, 0.50, 0, 0, 200, 100,
+                            0, 0, 100, 50, &x, &y);
+    CHECK(fabs(x - 50.0) < 0.001 && fabs(y - 49.0) < 0.001,
+          "touch map clamps to overlay local bounds (%f,%f)", x, y);
+    t2k_touch_iso_map_point(0, -1.0, 2.0, 0, 0, 200, 100,
+                            0, 0, 200, 100, &x, &y);
+    CHECK(fabs(x - 0.0) < 0.001 && fabs(y - 99.0) < 0.001,
+          "touch map clamps normalized input (%f,%f)", x, y);
+#endif
+}
+
+static void test_sway_hit_coordinates(void)
+{
+    struct t2k_overlay ov = { .width = 3048, .height = 2032,
+                              .surface_w = 1524, .surface_h = 1016 };
+    double x, y;
+    t2k_overlay_set_output_layout(&ov, -1524, 120, -1524, -100, 3444, 1300);
+    t2k_overlay_to_sway_point(&ov, 200, 80, &x, &y);
+    CHECK(x == -1424 && y == 160, "Sway negative output origin (%f,%f)", x, y);
+    t2k_overlay_set_output_layout(&ov, 1920, -100, -640, -100, 4084, 1300);
+    t2k_overlay_to_sway_point(&ov, 201, 81, &x, &y);
+    CHECK(x == 2020.5 && y == -59.5, "Sway offset after layout change (%f,%f)", x, y);
+    t2k_overlay_set_output_layout(&ov, 0, 0, 0, 0, 0, 0);
+    t2k_overlay_to_sway_point(&ov, 200, 80, &x, &y);
+    CHECK(x == 100 && y == 40, "Sway local fallback (%f,%f)", x, y);
+}
+
+static void test_layout_touch_mode(void)
+{
+    char dir[] = "/tmp/t2k-mode-XXXXXX", a[96], b[96], err[256] = "";
+    static const char data[] =
+        "{\"version\":1,\"name\":\"布局甲\",\"controllers\":[],\"extra\":{\"touch_mode\":\"untouched\"},"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\",\"controls\":[]}]}}}";
+    if (!mkdtemp(dir)) { CHECK(false, "mode test directory"); return; }
+    snprintf(a, sizeof(a), "%s/a.json", dir);
+    snprintf(b, sizeof(b), "%s/b.json", dir);
+    FILE *file = fopen(a, "w");
+    struct stat st, stale;
+    struct t2k_config cfg;
+    if (!file) { CHECK(false, "mode fixture"); goto done; }
+    fputs(data, file);
+    fclose(file);
+    if (stat(a, &st)) { CHECK(false, "mode stat"); goto done; }
+    stale = st;
+    CHECK(!t2k_save_touch_mode(a, b, &st, T2K_TOUCHSCREEN, err, sizeof(err)), "copy mode %s", err);
+    CHECK(t2k_save_touch_mode(a, b, &st, T2K_TOUCHPAD, err, sizeof(err)) != 0, "protect existing copy");
+    char *raw = t2k_read_file(a, NULL, err, sizeof(err));
+    CHECK(raw && !strcmp(raw, data), "preserve original template");
+    free(raw);
+    CHECK(!t2k_save_touch_mode(a, a, &st, T2K_TOUCHSCREEN_BLOCKED, err, sizeof(err)), "save A %s", err);
+    CHECK(t2k_save_touch_mode(a, a, &stale, T2K_TOUCHPAD, err, sizeof(err)) != 0, "reject stale revision");
+    CHECK(!t2k_config_load(b, &cfg, err, sizeof(err)) && cfg.touch_mode == T2K_TOUCHSCREEN,
+          "separate mode B %s", err);
+    CHECK(!stat(b, &st) && !t2k_save_touch_mode(b, b, &st, T2K_TOUCHPAD, err, sizeof(err)),
+          "replace B mode %s", err);
+    CHECK(!t2k_config_load(b, &cfg, err, sizeof(err)) && cfg.touch_mode == T2K_TOUCHPAD,
+          "reload B %s", err);
+    CHECK(!t2k_config_load(a, &cfg, err, sizeof(err)) && cfg.touch_mode == T2K_TOUCHSCREEN_BLOCKED,
+          "retain A mode %s", err);
+    raw = t2k_read_file(b, NULL, err, sizeof(err));
+    CHECK(raw && strstr(raw, "\"touch_mode\":\"untouched\"") && strstr(raw, "布局甲"),
+          "preserve unknown fields and UTF-8");
+    free(raw);
+done:
+    unlink(a);
+    unlink(b);
+    rmdir(dir);
 }
 
 int main(void)
 {
+    test_layout_touch_mode();
+    test_sway_hit_coordinates();
     test_json_parser();
     test_config_validation();
+    test_pointer_options();
+    test_semantics_and_multipad_outputs();
     test_button_refcount_and_slip();
     test_joystick_dpad();
     test_touchpad_mouse();
+    test_touchpad_with_sticks();
+    test_touchscreen_blocked_mode();
+    test_touchscreen_bindings_and_mapping();
+    test_fixed_gui_key();
     test_keyboard_combo();
     test_multitouch_concurrent();
     test_layers_and_exit();
     test_direct_and_resize();
     test_output_trigger_hat_and_release_all();
+    test_focus_release_preserves_touchpad();
     test_renderer();
     test_default_layout_render_sizes();
     test_backend_selection();

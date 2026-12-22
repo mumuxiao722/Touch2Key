@@ -21,6 +21,7 @@ struct json_value;
 struct json_pair {
     char *key;
     struct json_value *value;
+    size_t value_start, value_end; /* byte offsets into the parsed document */
 };
 
 struct json_value {

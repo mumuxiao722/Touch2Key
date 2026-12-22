@@ -1,0 +1,657 @@
+{
+  "schema": "touch2key.layout",
+  "version": 1,
+  "name": "Xbox 360 (uinput)",
+  "hint_skin": "xbox",
+  "combo_delay_ms": 30,
+  "vibration": false,
+  "controllers": [
+    {
+      "id": "pad0",
+      "type": "xbox",
+      "backend": "uinput",
+      "primary": true
+    }
+  ],
+  "orientations": {
+    "landscape": {
+      "touch_rotation": 0,
+      "layers": [
+        {
+          "id": "main",
+          "uuid": "t2k-lmain",
+          "visible_when": "always",
+          "controls": [
+            {
+              "id": "lt",
+              "uuid": "t2k-lt",
+              "type": "button",
+              "rect": {
+                "x": 0.021,
+                "y": 0.024,
+                "w": 0.15,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "LT",
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_trigger"
+              },
+              "corners": 9
+            },
+            {
+              "id": "lb",
+              "uuid": "t2k-lb",
+              "type": "button",
+              "rect": {
+                "x": 0.121,
+                "y": 0.024,
+                "w": 0.15,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "LB",
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_bumper"
+              },
+              "corners": 6
+            },
+            {
+              "id": "rb",
+              "uuid": "t2k-rb",
+              "type": "button",
+              "rect": {
+                "x": 0.6835,
+                "y": 0.024,
+                "w": 0.15,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "RB",
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_bumper"
+              },
+              "corners": 9
+            },
+            {
+              "id": "rt",
+              "uuid": "t2k-rt",
+              "type": "button",
+              "rect": {
+                "x": 0.7835,
+                "y": 0.024,
+                "w": 0.15,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "RT",
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_trigger"
+              },
+              "corners": 6
+            },
+            {
+              "id": "move",
+              "uuid": "t2k-move",
+              "type": "joystick",
+              "rect": {
+                "x": 0.021,
+                "y": 0.23,
+                "w": 0.3,
+                "h": 0.3
+              },
+              "label": "MOVE",
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_stick"
+              },
+              "deadzone": 0.08,
+              "sensitivity": 1.0
+            },
+            {
+              "id": "dpad",
+              "uuid": "t2k-dpad",
+              "type": "dpad",
+              "rect": {
+                "x": 0.155,
+                "y": 0.59,
+                "w": 0.258,
+                "h": 0.258
+              },
+              "label": "D-PAD",
+              "bind": {
+                "device": "pad0",
+                "semantic": "dpad"
+              },
+              "deadzone": 0.3,
+              "hysteresis_deg": 12.0
+            },
+            {
+              "id": "y",
+              "uuid": "t2k-y",
+              "type": "button",
+              "rect": {
+                "x": 0.80747,
+                "y": 0.143,
+                "w": 0.12,
+                "h": 0.12
+              },
+              "auto_label": true,
+              "label": "Y",
+              "bind": {
+                "device": "pad0",
+                "semantic": "north"
+              },
+              "corners": 15
+            },
+            {
+              "id": "x",
+              "uuid": "t2k-x",
+              "type": "button",
+              "rect": {
+                "x": 0.715606,
+                "y": 0.281,
+                "w": 0.12,
+                "h": 0.12
+              },
+              "auto_label": true,
+              "label": "X",
+              "bind": {
+                "device": "pad0",
+                "semantic": "west"
+              },
+              "corners": 15
+            },
+            {
+              "id": "b",
+              "uuid": "t2k-b",
+              "type": "button",
+              "rect": {
+                "x": 0.899333,
+                "y": 0.281,
+                "w": 0.12,
+                "h": 0.12
+              },
+              "auto_label": true,
+              "label": "B",
+              "bind": {
+                "device": "pad0",
+                "semantic": "east"
+              },
+              "corners": 15
+            },
+            {
+              "id": "a",
+              "uuid": "t2k-a",
+              "type": "button",
+              "rect": {
+                "x": 0.80747,
+                "y": 0.419,
+                "w": 0.12,
+                "h": 0.12
+              },
+              "auto_label": true,
+              "label": "A",
+              "bind": {
+                "device": "pad0",
+                "semantic": "south"
+              },
+              "corners": 15
+            },
+            {
+              "id": "rmove",
+              "uuid": "t2k-rmove",
+              "type": "joystick",
+              "rect": {
+                "x": 0.66,
+                "y": 0.57,
+                "w": 0.3,
+                "h": 0.3
+              },
+              "label": "LOOK",
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_stick"
+              },
+              "deadzone": 0.08,
+              "sensitivity": 1.0
+            },
+            {
+              "id": "l3",
+              "type": "button",
+              "label": "L3",
+              "auto_label": true,
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_stick_click"
+              },
+              "uuid": "t2k-landscape-l3",
+              "rect": {
+                "x": 0.021,
+                "y": 0.14,
+                "w": 0.1,
+                "h": 0.09
+              },
+              "corners": 15
+            },
+            {
+              "id": "r3",
+              "type": "button",
+              "label": "R3",
+              "auto_label": true,
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_stick_click"
+              },
+              "uuid": "t2k-landscape-r3",
+              "rect": {
+                "x": 0.86,
+                "y": 0.55,
+                "w": 0.1,
+                "h": 0.09
+              },
+              "corners": 15
+            },
+            {
+              "id": "back",
+              "uuid": "t2k-back",
+              "type": "button",
+              "rect": {
+                "x": 0.373333,
+                "y": 0.875,
+                "w": 0.11,
+                "h": 0.09
+              },
+              "auto_label": true,
+              "label": "View",
+              "bind": {
+                "device": "pad0",
+                "semantic": "back"
+              },
+              "corners": 15
+            },
+            {
+              "id": "guide",
+              "uuid": "t2k-guide",
+              "type": "button",
+              "rect": {
+                "x": 0.466666,
+                "y": 0.875,
+                "w": 0.1,
+                "h": 0.09
+              },
+              "auto_label": true,
+              "label": "XBOX",
+              "bind": {
+                "device": "pad0",
+                "semantic": "guide"
+              },
+              "corners": 15
+            },
+            {
+              "id": "start",
+              "uuid": "t2k-start",
+              "type": "button",
+              "rect": {
+                "x": 0.553333,
+                "y": 0.875,
+                "w": 0.11,
+                "h": 0.09
+              },
+              "auto_label": true,
+              "label": "Menu",
+              "bind": {
+                "device": "pad0",
+                "semantic": "start"
+              },
+              "corners": 15
+            },
+            {
+              "id": "gui",
+              "uuid": "t2k-gui-l",
+              "type": "button",
+              "rect": {
+                "x": 0.894,
+                "y": 0.024,
+                "w": 0.128,
+                "h": 0.08
+              },
+              "label": "GUI",
+              "action": "toggle_gui",
+              "corners": 15,
+              "draggable": false,
+              "visible_when": "always",
+              "text_align": "center",
+              "bold": true,
+              "italic": false
+            }
+          ]
+        }
+      ]
+    },
+    "portrait": {
+      "touch_rotation": 90,
+      "layers": [
+        {
+          "id": "main",
+          "uuid": "t2k-plmain",
+          "visible_when": "always",
+          "controls": [
+            {
+              "id": "lt",
+              "uuid": "t2k-portrait-lt",
+              "type": "button",
+              "rect": {
+                "x": 0.024,
+                "y": 0.012,
+                "w": 0.115,
+                "h": 0.075
+              },
+              "auto_label": true,
+              "label": "LT",
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_trigger"
+              },
+              "corners": 9
+            },
+            {
+              "id": "lb",
+              "uuid": "t2k-portrait-lb",
+              "type": "button",
+              "rect": {
+                "x": 0.139,
+                "y": 0.012,
+                "w": 0.115,
+                "h": 0.075
+              },
+              "auto_label": true,
+              "label": "LB",
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_bumper"
+              },
+              "corners": 6
+            },
+            {
+              "id": "rb",
+              "uuid": "t2k-portrait-rb",
+              "type": "button",
+              "rect": {
+                "x": 0.606,
+                "y": 0.012,
+                "w": 0.115,
+                "h": 0.075
+              },
+              "auto_label": true,
+              "label": "RB",
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_bumper"
+              },
+              "corners": 9
+            },
+            {
+              "id": "rt",
+              "uuid": "t2k-portrait-rt",
+              "type": "button",
+              "rect": {
+                "x": 0.721,
+                "y": 0.012,
+                "w": 0.115,
+                "h": 0.075
+              },
+              "auto_label": true,
+              "label": "RT",
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_trigger"
+              },
+              "corners": 6
+            },
+            {
+              "id": "move",
+              "uuid": "t2k-pmove",
+              "type": "joystick",
+              "rect": {
+                "x": 0.024,
+                "y": 0.14,
+                "w": 0.24,
+                "h": 0.24
+              },
+              "label": "MOVE",
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_stick"
+              },
+              "deadzone": 0.08,
+              "sensitivity": 1.0
+            },
+            {
+              "id": "dpad",
+              "uuid": "t2k-pdpad",
+              "type": "dpad",
+              "rect": {
+                "x": 0.08,
+                "y": 0.7,
+                "w": 0.19,
+                "h": 0.19
+              },
+              "label": "D-PAD",
+              "bind": {
+                "device": "pad0",
+                "semantic": "dpad"
+              },
+              "deadzone": 0.3,
+              "hysteresis_deg": 12.0
+            },
+            {
+              "id": "y",
+              "uuid": "t2k-portrait-y",
+              "type": "button",
+              "rect": {
+                "x": 0.753,
+                "y": 0.085,
+                "w": 0.105,
+                "h": 0.105
+              },
+              "auto_label": true,
+              "label": "Y",
+              "bind": {
+                "device": "pad0",
+                "semantic": "north"
+              },
+              "corners": 15
+            },
+            {
+              "id": "x",
+              "uuid": "t2k-portrait-x",
+              "type": "button",
+              "rect": {
+                "x": 0.635,
+                "y": 0.163,
+                "w": 0.105,
+                "h": 0.105
+              },
+              "auto_label": true,
+              "label": "X",
+              "bind": {
+                "device": "pad0",
+                "semantic": "west"
+              },
+              "corners": 15
+            },
+            {
+              "id": "b",
+              "uuid": "t2k-pb",
+              "type": "button",
+              "rect": {
+                "x": 0.871,
+                "y": 0.163,
+                "w": 0.105,
+                "h": 0.105
+              },
+              "auto_label": true,
+              "label": "B",
+              "bind": {
+                "device": "pad0",
+                "semantic": "east"
+              },
+              "corners": 15
+            },
+            {
+              "id": "a",
+              "uuid": "t2k-pa",
+              "type": "button",
+              "rect": {
+                "x": 0.753,
+                "y": 0.241,
+                "w": 0.105,
+                "h": 0.105
+              },
+              "auto_label": true,
+              "label": "A",
+              "bind": {
+                "device": "pad0",
+                "semantic": "south"
+              },
+              "corners": 15
+            },
+            {
+              "id": "rmove",
+              "uuid": "t2k-prmove",
+              "type": "joystick",
+              "rect": {
+                "x": 0.736,
+                "y": 0.683,
+                "w": 0.24,
+                "h": 0.24
+              },
+              "label": "LOOK",
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_stick"
+              },
+              "deadzone": 0.08,
+              "sensitivity": 1.0
+            },
+            {
+              "id": "l3",
+              "type": "button",
+              "label": "L3",
+              "auto_label": true,
+              "bind": {
+                "device": "pad0",
+                "semantic": "left_stick_click"
+              },
+              "uuid": "t2k-portrait-l3",
+              "rect": {
+                "x": 0.024,
+                "y": 0.075,
+                "w": 0.095,
+                "h": 0.08
+              },
+              "corners": 15
+            },
+            {
+              "id": "r3",
+              "type": "button",
+              "label": "R3",
+              "auto_label": true,
+              "bind": {
+                "device": "pad0",
+                "semantic": "right_stick_click"
+              },
+              "uuid": "t2k-portrait-r3",
+              "rect": {
+                "x": 0.881,
+                "y": 0.625,
+                "w": 0.095,
+                "h": 0.08
+              },
+              "corners": 15
+            },
+            {
+              "id": "back",
+              "uuid": "t2k-portrait-back",
+              "type": "button",
+              "rect": {
+                "x": 0.285,
+                "y": 0.92,
+                "w": 0.13,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "View",
+              "bind": {
+                "device": "pad0",
+                "semantic": "back"
+              },
+              "corners": 15
+            },
+            {
+              "id": "guide",
+              "uuid": "t2k-portrait-guide",
+              "type": "button",
+              "rect": {
+                "x": 0.44,
+                "y": 0.92,
+                "w": 0.12,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "XBOX",
+              "bind": {
+                "device": "pad0",
+                "semantic": "guide"
+              },
+              "corners": 15
+            },
+            {
+              "id": "start",
+              "uuid": "t2k-portrait-start",
+              "type": "button",
+              "rect": {
+                "x": 0.585,
+                "y": 0.92,
+                "w": 0.13,
+                "h": 0.08
+              },
+              "auto_label": true,
+              "label": "Menu",
+              "bind": {
+                "device": "pad0",
+                "semantic": "start"
+              },
+              "corners": 15
+            },
+            {
+              "id": "gui",
+              "uuid": "t2k-gui-p",
+              "type": "button",
+              "rect": {
+                "x": 0.848,
+                "y": 0.012,
+                "w": 0.128,
+                "h": 0.075
+              },
+              "label": "GUI",
+              "action": "toggle_gui",
+              "corners": 15,
+              "draggable": false,
+              "visible_when": "always",
+              "text_align": "center",
+              "bold": true,
+              "italic": false
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "touch_mode": "touchscreen_blocked"
+}

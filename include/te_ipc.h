@@ -9,6 +9,13 @@
 
 #define TE_IPC_MAGIC 0x5445324bu /* "TE2K" */
 
+/* TE_MSG_SLOT_DOWN.value flags. Zero retains the original worker policy. */
+enum te_tap_flags {
+    TE_NO_SINGLE = 1,
+    TE_NO_TWO_FINGER = 2,
+    TE_NO_TAP_DRAG = 4,
+};
+
 enum te_msg_type {
     TE_MSG_CONFIG       = 1, /* rotation, max_x, max_y */
     TE_MSG_SLOT_DOWN    = 2, /* slot, x, y */
@@ -17,6 +24,7 @@ enum te_msg_type {
     TE_MSG_SLOT_CANCEL  = 5, /* slot */
     TE_MSG_MOUSE_BUTTON = 6, /* x=button code, value=press(1)/release(0) */
     TE_MSG_SHUTDOWN     = 7,
+    TE_MSG_MOUSE_WHEEL  = 8, /* x=REL_WHEEL/REL_HWHEEL, value=signed ticks */
 };
 
 struct te_msg {

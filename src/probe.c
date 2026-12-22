@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #define _GNU_SOURCE
 #include "probe.h"
+#include "t2k-config.h"
+#include "sway.h"
+#include "usbip.h"
 #include "util.h"
 #include <dirent.h>
 #include <errno.h>
@@ -136,7 +139,7 @@ void t2k_probe_uinput(bool *available, char *err, size_t errlen)
     if (err && errlen) err[0] = '\0';
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
-        if (err) snprintf(err, errlen, "/dev/uinput: %s", strerror(errno));
+        if (err) t2k_format_uinput_open_error(err, errlen, "/dev/uinput", errno);
         return;
     }
     close(fd);
@@ -423,6 +426,7 @@ int t2k_query_output_size(const char *display_name, int *w, int *h)
     return 0;
 }
 
+#ifdef T2K_ENABLE_NESTED_FALLBACK
 static bool command_in_path(const char *name)
 {
     const char *path = getenv("PATH");
@@ -460,63 +464,6 @@ static int run_capture(const char *cmd, char *out, size_t outlen)
     return rc;
 }
 
-static bool parse_version_triplet(const char *s, int *maj, int *min, int *pat)
-{
-    for (const char *p = s; *p; p++) {
-        if (*p >= '0' && *p <= '9') {
-            int a = 0, b = 0, c = 0;
-            int n = sscanf(p, "%d.%d.%d", &a, &b, &c);
-            if (n >= 2) {
-                *maj = a; *min = b; *pat = n >= 3 ? c : 0;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-void t2k_detect_gamescope(bool *installed, bool *meets_min, char *version, size_t vlen)
-{
-    *installed = false;
-    *meets_min = false;
-    version[0] = '\0';
-    if (!command_in_path("gamescope")) return;
-    *installed = true;
-    char buf[1024];
-    run_capture("gamescope --version 2>&1", buf, sizeof(buf));
-    /* Try direct "gamescope version X.Y.Z" anywhere in output */
-    char *vp = strstr(buf, "gamescope version");
-    int maj = 0, min = 0, pat = 0;
-    bool ok = false;
-    if (vp) {
-        vp += strlen("gamescope version");
-        while (*vp == ' ' || *vp == '\t') vp++;
-        if (*vp == 'v') vp++;
-        if (*vp >= '0' && *vp <= '9') {
-            int n = sscanf(vp, "%d.%d.%d", &maj, &min, &pat);
-            ok = (n == 3);
-        }
-    }
-    if (ok) snprintf(version, vlen, "%d.%d.%d", maj, min, pat);
-    if (!ok || strstr(version, "0.0.0")) {
-        snprintf(version, vlen, "%s", "");
-        run_capture("rpm -q --qf '%{VERSION}' gamescope 2>/dev/null", buf, sizeof(buf));
-        if (buf[0] && strncmp(buf, "package ", 8) != 0 &&
-            parse_version_triplet(buf, &maj, &min, &pat)) {
-            snprintf(version, vlen, "%d.%d.%d", maj, min, pat);
-            ok = true;
-        }
-    }
-    if (!ok) {
-        run_capture("dpkg-query -W -f='${Version}' gamescope 2>/dev/null", buf, sizeof(buf));
-        if (buf[0] && parse_version_triplet(buf, &maj, &min, &pat)) {
-            snprintf(version, vlen, "%d.%d.%d", maj, min, pat);
-            ok = true;
-        }
-    }
-    if (ok) *meets_min = (maj > 3) || (maj == 3 && min >= 17);
-}
-
 void t2k_detect_labwc(bool *installed, char *version, size_t vlen)
 {
     *installed = command_in_path("labwc");
@@ -536,6 +483,8 @@ void t2k_detect_labwc(bool *installed, char *version, size_t vlen)
     }
 }
 
+#endif /* T2K_ENABLE_NESTED_FALLBACK */
+
 void t2k_probe_all(struct t2k_probe_result *r, const char *touchscreen_override)
 {
     memset(r, 0, sizeof(*r));
@@ -545,9 +494,27 @@ void t2k_probe_all(struct t2k_probe_result *r, const char *touchscreen_override)
     t2k_probe_layer_shell(disp, &r->layer_shell_available, &r->layer_shell_has_required,
                           &r->virtual_pointer_available,
                           r->layer_shell_detail, sizeof(r->layer_shell_detail));
-    t2k_detect_gamescope(&r->gamescope_installed, &r->gamescope_meets_min,
-                         r->gamescope_version, sizeof(r->gamescope_version));
+    r->sway_available = t2k_sway_available();
+#ifdef T2K_ENABLE_NESTED_LABWC
     t2k_detect_labwc(&r->labwc_installed, r->labwc_version, sizeof(r->labwc_version));
+#endif
+    struct t2k_usbip_probe_result up;
+    memset(&up, 0, sizeof(up));
+    t2k_usbip_probe(&up);
+    r->usbip_available = up.available;
+    r->usbip_vhci = up.vhci_available;
+    r->usbip_vhci_loaded = up.vhci_loaded;
+    r->usbip_vhci_module_file = up.vhci_module_file;
+    r->usbip_core_loaded = up.core_loaded;
+    r->usbip_core_module_file = up.core_module_file;
+    r->usbip_loadable = up.loadable;
+    r->usbip_privileged = up.privileged;
+    r->usbip_pkexec = up.pkexec_available;
+    r->usbip_helper = up.helper_available;
+    r->usbip_free_ports = up.free_ports;
+    snprintf(r->usbip_helper_path, sizeof(r->usbip_helper_path), "%s", up.helper_path);
+    snprintf(r->usbip_sysfs, sizeof(r->usbip_sysfs), "%s", up.sysfs);
+    snprintf(r->usbip_detail, sizeof(r->usbip_detail), "%s", up.detail);
     struct t2k_output_info oi;
     if (t2k_query_output_info(disp, &oi) == 0) {
         r->outer_w = oi.logical_w;
@@ -574,16 +541,14 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
     if (reason && reason_len) reason[0] = '\0';
     if (requested == T2K_BACKEND_AUTO) {
         if (native_ready(r)) return T2K_BACKEND_NATIVE;
+#ifdef T2K_ENABLE_NESTED_LABWC
         if (r->labwc_installed) return T2K_BACKEND_NESTED_LABWC;
-        if (r->gamescope_installed && r->gamescope_meets_min) return T2K_BACKEND_NESTED_GAMESCOPE;
+#endif
         if (reason) {
-            if (!r->layer_shell_available)
-                snprintf(reason, reason_len, "current compositor lacks zwlr_layer_shell_v1; install labwc or gamescope >= 3.17.0 for a nested session");
+            if (!r->layer_shell_available || !r->layer_shell_has_required)
+                snprintf(reason, reason_len, "current compositor lacks zwlr_layer_shell_v1; install labwc for a nested session");
             else if (!r->virtual_pointer_available)
                 snprintf(reason, reason_len, "current compositor lacks zwlr_virtual_pointer_manager_v1 (required for touchpad pointer injection); install labwc for a nested session");
-            else if (!r->gamescope_meets_min)
-                snprintf(reason, reason_len, "gamescope version '%s' < 3.17.0 and labwc unavailable",
-                         r->gamescope_version[0] ? r->gamescope_version : "not found");
             else
                 snprintf(reason, reason_len, "no usable compositor backend");
         }
@@ -599,25 +564,35 @@ enum t2k_backend t2k_select_backend(enum t2k_backend requested,
         }
         return T2K_BACKEND_UNAVAILABLE;
     }
-    if (requested == T2K_BACKEND_NESTED_GAMESCOPE) {
-        if (!r->gamescope_installed) {
-            if (reason) snprintf(reason, reason_len, "gamescope executable not found");
+    if (requested == T2K_BACKEND_SWAY) {
+        if (!native_ready(r)) {
+            if (reason) {
+                if (!r->layer_shell_available || !r->layer_shell_has_required)
+                    snprintf(reason, reason_len, "sway backend requires zwlr_layer_shell_v1: %s", r->layer_shell_detail);
+                else
+                    snprintf(reason, reason_len, "sway backend requires zwlr_virtual_pointer_manager_v1");
+            }
             return T2K_BACKEND_UNAVAILABLE;
         }
-        if (!r->gamescope_meets_min) {
-            if (reason) snprintf(reason, reason_len, "gamescope '%s' < 3.17.0 (nested touch requires >= 3.17.0)",
-                                 r->gamescope_version[0] ? r->gamescope_version : "unknown");
+        if (!r->sway_available) {
+            if (reason) snprintf(reason, reason_len, "sway backend unavailable: Sway IPC socket not found");
             return T2K_BACKEND_UNAVAILABLE;
         }
-        return T2K_BACKEND_NESTED_GAMESCOPE;
+        return T2K_BACKEND_SWAY;
     }
     if (requested == T2K_BACKEND_NESTED_LABWC) {
+#ifdef T2K_ENABLE_NESTED_LABWC
         if (!r->labwc_installed) {
-            if (reason) snprintf(reason, reason_len, "labwc executable not found");
+            if (reason) snprintf(reason, reason_len, "labwc executable not found; install labwc");
             return T2K_BACKEND_UNAVAILABLE;
         }
         return T2K_BACKEND_NESTED_LABWC;
+#else
+        if (reason) snprintf(reason, reason_len, "nested_labwc support was disabled at build time");
+        return T2K_BACKEND_UNAVAILABLE;
+#endif
     }
+    if (reason) snprintf(reason, reason_len, "unknown compositor backend");
     return T2K_BACKEND_UNAVAILABLE;
 }
 
@@ -625,7 +600,7 @@ const char *t2k_backend_name(enum t2k_backend b)
 {
     switch (b) {
     case T2K_BACKEND_NATIVE: return "native_layer_shell";
-    case T2K_BACKEND_NESTED_GAMESCOPE: return "nested_gamescope";
+    case T2K_BACKEND_SWAY: return "sway";
     case T2K_BACKEND_NESTED_LABWC: return "nested_labwc";
     case T2K_BACKEND_AUTO: return "auto";
     default: return "unavailable";
@@ -636,7 +611,7 @@ int t2k_parse_backend(const char *name, enum t2k_backend *out)
 {
     if (!name || strcmp(name, "auto") == 0) { *out = T2K_BACKEND_AUTO; return 0; }
     if (strcmp(name, "native_layer_shell") == 0 || strcmp(name, "native") == 0) { *out = T2K_BACKEND_NATIVE; return 0; }
-    if (strcmp(name, "nested_gamescope") == 0) { *out = T2K_BACKEND_NESTED_GAMESCOPE; return 0; }
+    if (strcmp(name, "sway") == 0) { *out = T2K_BACKEND_SWAY; return 0; }
     if (strcmp(name, "nested_labwc") == 0) { *out = T2K_BACKEND_NESTED_LABWC; return 0; }
     return -1;
 }

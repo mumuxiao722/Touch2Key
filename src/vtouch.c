@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include "vtouch.h"
+#include "util.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -45,7 +46,8 @@ int t2k_vtouch_open(struct t2k_vtouch *v, char *err, size_t errlen)
     v->next_tid = 1;
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
-        if (err && errlen) snprintf(err, errlen, "open /dev/uinput: %s", strerror(errno));
+        if (err && errlen)
+            t2k_format_uinput_open_error(err, errlen, "open /dev/uinput", errno);
         return -1;
     }
     if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 ||

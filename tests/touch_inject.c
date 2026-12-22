@@ -1,4 +1,5 @@
 /* Synthetic protocol-B touchscreen for automated integration tests.
+ * Optional argv[1] selects the device name (default below).
  * SPDX-License-Identifier: GPL-3.0-only
  *
  * Creates a uinput touchscreen and reads line commands on stdin:
@@ -48,6 +49,8 @@ static void abs_setup(int code, int min, int max)
     if (ioctl(ufd, UI_ABS_SETUP, &as) < 0) perror("UI_ABS_SETUP");
 }
 
+static const char *g_dev_name = "touch2key Test Touchscreen";
+
 static int find_node(char *out, size_t outlen)
 {
     for (int i = 0; i < 128; i++) {
@@ -59,7 +62,7 @@ static int find_node(char *out, size_t outlen)
         if (!fgets(buf, sizeof(buf), f)) { fclose(f); continue; }
         fclose(f);
         buf[strcspn(buf, "\r\n")] = '\0';
-        if (strcmp(buf, "touch2key Test Touchscreen") == 0) {
+        if (strcmp(buf, g_dev_name) == 0) {
             snprintf(out, outlen, "/dev/input/event%d", i);
             return i;
         }
@@ -69,7 +72,9 @@ static int find_node(char *out, size_t outlen)
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    const char *dev_name = (argc > 1 && argv[1] && *argv[1])
+        ? argv[1] : "touch2key Test Touchscreen";
+    g_dev_name = dev_name;
     setvbuf(stdout, NULL, _IOLBF, 0);
     ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (ufd < 0) { perror("open /dev/uinput"); return 1; }
@@ -85,7 +90,7 @@ int main(int argc, char **argv)
     ioctl(ufd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
     struct uinput_setup us;
     memset(&us, 0, sizeof(us));
-    snprintf(us.name, sizeof(us.name), "touch2key Test Touchscreen");
+    snprintf(us.name, sizeof(us.name), "%s", dev_name);
     us.id.bustype = BUS_USB;
     us.id.vendor = 0x2717;
     us.id.product = 0x2a01;

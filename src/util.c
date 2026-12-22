@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -202,6 +203,53 @@ void t2k_self_dir(char *buf, size_t buflen)
     char *slash = strrchr(path, '/');
     if (slash) *slash = '\0';
     snprintf(buf, buflen, "%s", path);
+}
+
+bool t2k_user_in_group(const char *name)
+{
+    if (!name || !*name) return false;
+    struct group *gr = getgrnam(name);
+    if (!gr) return false;
+    gid_t want = gr->gr_gid;
+    if (getgid() == want || getegid() == want) return true;
+    int n = getgroups(0, NULL);
+    if (n <= 0) return false;
+    gid_t *groups = malloc((size_t)n * sizeof(*groups));
+    if (!groups) return false;
+    int got = getgroups(n, groups);
+    bool found = false;
+    for (int i = 0; i < got; i++) {
+        if (groups[i] == want) {
+            found = true;
+            break;
+        }
+    }
+    free(groups);
+    return found;
+}
+
+bool t2k_user_in_uinput_group(void)
+{
+    return t2k_user_in_group("uinput");
+}
+
+void t2k_format_group_open_error(char *buf, size_t len, const char *what,
+                                 const char *group, int err)
+{
+    if (!buf || len == 0) return;
+    const char *reason = err ? strerror(err) : "unknown error";
+    if ((err == EACCES || err == EPERM) && group && !t2k_user_in_group(group))
+        snprintf(buf, len,
+                 "%s: %s (current user is not in the '%s' group; run 'sudo usermod -aG %s $USER' and log in again)",
+                 what, reason, group, group);
+    else
+        snprintf(buf, len, "%s: %s", what, reason);
+}
+
+void t2k_format_uinput_open_error(char *buf, size_t len,
+                                  const char *what, int err)
+{
+    t2k_format_group_open_error(buf, len, what, "uinput", err);
 }
 
 int t2k_parse_resolution(const char *s, int *w, int *h)

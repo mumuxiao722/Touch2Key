@@ -20,7 +20,13 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <math.h>
+#include <linux/input-event-codes.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,6 +37,8 @@
 #include <wayland-client.h>
 #include <wayland-client-protocol.h>
 #include "xdg-shell-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
+#include "nested_input.h"
 
 struct wl_proxy *(*real_marshal_flags)(struct wl_proxy *, uint32_t,
                                        const struct wl_interface *, uint32_t,
@@ -45,14 +53,35 @@ static bool g_inited;
 static bool g_active;
 static bool g_is_labwc;
 static bool g_hide_cursor;
+static bool g_forward_input;
 static double g_sx = 1.0, g_sy = 1.0;
 static int g_outer_w, g_outer_h;
+static int g_inner_w, g_inner_h;
+static struct t2k_nested_cursor_shm *g_cursor_shm;
+static char g_touch_socket[512];
+static int g_touch_fd = -1;
+static bool g_host_ptr_valid;
+static double g_host_ptr_x, g_host_ptr_y;
+/* wlroots 0.20 already creates its own host relative-pointer object. We wrap
+ * that listener (see relative_motion_w) instead of creating a second one:
+ * relative deltas are scaled from host logical units to inner pixels, and the
+ * same scaled delta advances the shared logical cursor used by the overlay. */
+static bool g_host_rel_wrapped;
 
 static struct wl_proxy *g_viewporter;
 static struct wl_proxy *g_viewport;
 static struct wl_surface *g_output_surface;
 static bool g_dest_set;
 static bool g_logged_viewport;
+static char g_focus_path[512];
+static bool g_outer_tl_active = true;
+static bool g_outer_kb_focus = true;
+static int g_last_focus_state = -1;
+static uint64_t g_focus_seq = 0;
+/* Mutter hides the host pointer on a touch edge. A click that brings
+ * it back can arrive as enter + release, with no button press. */
+static struct wl_surface *g_touch_surface;
+static uint32_t g_touch_serial;
 
 /* Minimal local wp_viewport interface metadata for the proxy we create from
  * the host compositor's wp_viewporter.  We only issue set_destination. */
@@ -72,7 +101,7 @@ static void init_real(void)
     real_marshal_array_flags = dlsym(RTLD_NEXT, "wl_proxy_marshal_array_flags");
     real_add_listener = dlsym(RTLD_NEXT, "wl_proxy_add_listener");
     if (!real_marshal_flags || !real_marshal_array_flags || !real_add_listener) {
-        fprintf(stderr, "[t2k-wlscale] FATAL: cannot resolve libwayland-client symbols\n");
+        fprintf(stderr, "[touch2key-wlscale] FATAL: cannot resolve libwayland-client symbols\n");
         _exit(127);
     }
     g_inited = true;
@@ -92,6 +121,32 @@ static bool proc_name_is_labwc(void)
     return ok;
 }
 
+static void write_outer_focus(void)
+{
+    bool focused = g_outer_tl_active && g_outer_kb_focus;
+    int state = focused ? 1 : 0;
+    if (state == g_last_focus_state) return;
+    g_last_focus_state = state;
+    g_focus_seq++;
+    g_touch_surface = NULL;
+    if (g_focus_path[0]) {
+        char tmp[640];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", g_focus_path);
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "%d %llu\n", state,
+                             (unsigned long long)g_focus_seq);
+            ssize_t wr = write(fd, buf, (size_t)n);
+            (void)wr;
+            close(fd);
+            rename(tmp, g_focus_path);
+        }
+    }
+    fprintf(stderr, "[touch2key-wlscale] outer focus=%d (toplevel_active=%d keyboard_focus=%d)\n",
+            state, g_outer_tl_active, g_outer_kb_focus);
+}
+
 __attribute__((constructor))
 static void wlscale_init(void)
 {
@@ -101,25 +156,57 @@ static void wlscale_init(void)
     const char *eiw = getenv("T2K_WLSCALE_INNER_W");
     const char *eih = getenv("T2K_WLSCALE_INNER_H");
     g_is_labwc = proc_name_is_labwc();
+    const char *efocus = getenv("T2K_WLSCALE_FOCUS_FILE");
+    if (g_is_labwc && efocus && *efocus)
+        snprintf(g_focus_path, sizeof(g_focus_path), "%s", efocus);
     const char *ehide = getenv("T2K_WLSCALE_HIDE_CURSOR");
     g_hide_cursor = g_is_labwc && ehide && strcmp(ehide, "0") != 0;
     if (g_hide_cursor) {
-        fprintf(stderr, "[t2k-wlscale] hiding host cursor surface (overlay draws software cursor)\n");
+        fprintf(stderr, "[touch2key-wlscale] hiding host cursor surface (overlay draws software cursor)\n");
     }
     if (g_is_labwc && eow && eoh && eiw && eih) {
         int ow = atoi(eow), oh = atoi(eoh);
         int iw = atoi(eiw), ih = atoi(eih);
         if (ow > 0 && oh > 0 && iw > 0 && ih > 0) {
             g_outer_w = ow; g_outer_h = oh;
+            g_inner_w = iw; g_inner_h = ih;
             g_sx = (double)iw / (double)ow;
             g_sy = (double)ih / (double)oh;
-            g_active = true;
-            fprintf(stderr,
-                    "[t2k-wlscale] active outer=%dx%d inner=%dx%d sx=%.6f sy=%.6f\n",
-                    ow, oh, iw, ih, g_sx, g_sy);
+            /* Only attach the viewport when the inner mode differs from the
+             * host logical size; same-size sessions still use the scale
+             * ratios (1.0) for pointer/touch forwarding. */
+            g_active = (iw != ow || ih != oh);
+            if (g_active) {
+                fprintf(stderr,
+                        "[touch2key-wlscale] active outer=%dx%d inner=%dx%d sx=%.6f sy=%.6f\n",
+                        ow, oh, iw, ih, g_sx, g_sy);
+            }
         }
-    } else if (!g_is_labwc) {
-        g_active = false;
+    }
+    if (g_is_labwc) {
+        const char *shm_path = getenv("T2K_WLSCALE_CURSOR_SHM");
+        const char *touch_path = getenv("T2K_WLSCALE_TOUCH_SOCKET");
+        if (shm_path && *shm_path) {
+            int fd = open(shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                size_t sz = sizeof(struct t2k_nested_cursor_shm);
+                if (ftruncate(fd, (off_t)sz) == 0) {
+                    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                                   MAP_SHARED, fd, 0);
+                    if (p != MAP_FAILED)
+                        g_cursor_shm = p;
+                }
+                close(fd);
+            }
+        }
+        if (touch_path && *touch_path)
+            snprintf(g_touch_socket, sizeof(g_touch_socket), "%s", touch_path);
+        g_forward_input = (g_cursor_shm != NULL) || (g_touch_socket[0] != '\0');
+        if (g_forward_input) {
+            fprintf(stderr,
+                    "[touch2key-wlscale] forwarding host input to touch2key (cursor_shm=%d touch_socket=%d)\n",
+                    g_cursor_shm != NULL, g_touch_socket[0] != '\0');
+        }
     }
 
     /* The shim is only for the labwc process itself.  Do not let labwc's
@@ -142,6 +229,13 @@ static void wlscale_init(void)
         unsetenv("T2K_WLSCALE_INNER_W");
         unsetenv("T2K_WLSCALE_INNER_H");
         unsetenv("T2K_WLSCALE_HIDE_CURSOR");
+        unsetenv("T2K_WLSCALE_FOCUS_FILE");
+        unsetenv("T2K_WLSCALE_CURSOR_SHM");
+        unsetenv("T2K_WLSCALE_TOUCH_SOCKET");
+    }
+    if (g_is_labwc && g_active && g_focus_path[0]) {
+        g_last_focus_state = -1;
+        write_outer_focus();
     }
 }
 
@@ -208,7 +302,7 @@ static void ensure_viewport(void)
         if (!g_viewport) return;
         g_dest_set = false;
         if (!g_logged_viewport) {
-            fprintf(stderr, "[t2k-wlscale] attached viewport destination=%dx%d\n",
+            fprintf(stderr, "[touch2key-wlscale] attached viewport destination=%dx%d\n",
                     g_outer_w, g_outer_h);
             g_logged_viewport = true;
         }
@@ -223,10 +317,8 @@ static void ensure_viewport(void)
     }
 }
 
-/* The overlay draws the single software cursor inside the nested output.
- * Suppress wlroots' host cursor with wl_pointer.set_cursor(NULL); a
- * transparent cursor surface can flicker the outer compositor's cursor plane
- * on GNOME. */
+/* Optional host-cursor suppression for legacy software-cursor sessions.
+ * Current sessions use compositor-managed cursor surfaces. */
 struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
                                         const struct wl_interface *interface,
                                         uint32_t version, uint32_t flags, ...)
@@ -292,6 +384,21 @@ struct pointer_wrap {
     struct wl_pointer_listener orig;
     struct wl_pointer_listener wrapped;
     void *orig_data;
+    struct wl_surface *touch_leave;
+    uint64_t focus_seq;
+    uint32_t enter_serial;
+    unsigned buttons;
+    bool check_release;
+};
+struct relative_wrap {
+    struct zwp_relative_pointer_v1_listener orig;
+    struct zwp_relative_pointer_v1_listener wrapped;
+    void *orig_data;
+};
+struct keyboard_wrap {
+    struct wl_keyboard_listener orig;
+    struct wl_keyboard_listener wrapped;
+    void *orig_data;
 };
 struct toplevel_wrap {
     struct xdg_toplevel_listener orig;
@@ -299,10 +406,52 @@ struct toplevel_wrap {
     void *orig_data;
 };
 
+static bool touch_forwarding(void)
+{
+    return g_is_labwc && g_touch_socket[0] != '\0';
+}
+
+static bool pointer_forwarding(void)
+{
+    return g_is_labwc && g_cursor_shm != NULL;
+}
+
+static void send_nested_touch(int32_t type, int32_t id, double x, double y)
+{
+    if (!g_touch_socket[0]) return;
+    if (g_touch_fd < 0) {
+        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) return;
+        g_touch_fd = fd;
+    }
+    struct t2k_nested_touch_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.magic = T2K_NESTED_TOUCH_MAGIC;
+    msg.type = type;
+    msg.id = id;
+    msg.x = x;
+    msg.y = y;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(g_touch_socket) >= sizeof(addr.sun_path)) return;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_touch_socket);
+    (void)sendto(g_touch_fd, &msg, sizeof(msg), MSG_DONTWAIT,
+                 (struct sockaddr *)&addr, sizeof(addr));
+}
+
 static void touch_down_w(void *d, struct wl_touch *t, uint32_t serial,
                          uint32_t time, struct wl_surface *surface, int32_t id,
                          wl_fixed_t x, wl_fixed_t y)
 {
+    if (touch_forwarding()) {
+        g_touch_surface = surface;
+        g_touch_serial = serial;
+        send_nested_touch(T2K_NESTED_TOUCH_DOWN, id,
+                          wl_fixed_to_double(scale_fixed(x, g_sx)),
+                          wl_fixed_to_double(scale_fixed(y, g_sy)));
+        return;
+    }
     struct touch_wrap *w = d;
     if (w->orig.down)
         w->orig.down(w->orig_data, t, serial, time, surface, id,
@@ -311,12 +460,23 @@ static void touch_down_w(void *d, struct wl_touch *t, uint32_t serial,
 static void touch_up_w(void *d, struct wl_touch *t, uint32_t serial,
                        uint32_t time, int32_t id)
 {
+    if (touch_forwarding()) {
+        g_touch_serial = serial;
+        send_nested_touch(T2K_NESTED_TOUCH_UP, id, 0.0, 0.0);
+        return;
+    }
     struct touch_wrap *w = d;
     if (w->orig.up) w->orig.up(w->orig_data, t, serial, time, id);
 }
 static void touch_motion_w(void *d, struct wl_touch *t, uint32_t time,
                            int32_t id, wl_fixed_t x, wl_fixed_t y)
 {
+    if (touch_forwarding()) {
+        send_nested_touch(T2K_NESTED_TOUCH_MOTION, id,
+                          wl_fixed_to_double(scale_fixed(x, g_sx)),
+                          wl_fixed_to_double(scale_fixed(y, g_sy)));
+        return;
+    }
     struct touch_wrap *w = d;
     if (w->orig.motion)
         w->orig.motion(w->orig_data, t, time, id,
@@ -324,17 +484,27 @@ static void touch_motion_w(void *d, struct wl_touch *t, uint32_t time,
 }
 static void touch_frame_w(void *d, struct wl_touch *t)
 {
+    if (touch_forwarding()) {
+        send_nested_touch(T2K_NESTED_TOUCH_FRAME, 0, 0.0, 0.0);
+        return;
+    }
     struct touch_wrap *w = d;
     if (w->orig.frame) w->orig.frame(w->orig_data, t);
 }
 static void touch_cancel_w(void *d, struct wl_touch *t)
 {
+    if (touch_forwarding()) {
+        g_touch_surface = NULL;
+        send_nested_touch(T2K_NESTED_TOUCH_CANCEL, 0, 0.0, 0.0);
+        return;
+    }
     struct touch_wrap *w = d;
     if (w->orig.cancel) w->orig.cancel(w->orig_data, t);
 }
 static void touch_shape_w(void *d, struct wl_touch *t, int32_t id,
                           wl_fixed_t major, wl_fixed_t minor)
 {
+    if (touch_forwarding()) return;
     struct touch_wrap *w = d;
     if (w->orig.shape)
         w->orig.shape(w->orig_data, t, id, scale_fixed(major, g_sx),
@@ -343,16 +513,59 @@ static void touch_shape_w(void *d, struct wl_touch *t, int32_t id,
 static void touch_orientation_w(void *d, struct wl_touch *t, int32_t id,
                                 wl_fixed_t orientation)
 {
+    if (touch_forwarding()) return;
     struct touch_wrap *w = d;
     if (w->orig.orientation)
         w->orig.orientation(w->orig_data, t, id, orientation);
 }
+
+static void relative_motion_w(void *d, struct zwp_relative_pointer_v1 *rel,
+                              uint32_t utime_hi, uint32_t utime_lo,
+                              wl_fixed_t dx, wl_fixed_t dy,
+                              wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
+{
+    struct relative_wrap *w = d;
+    double rdx = wl_fixed_to_double(dx) * g_sx;
+    double rdy = wl_fixed_to_double(dy) * g_sy;
+    double rdxu = wl_fixed_to_double(dx_unaccel) * g_sx;
+    double rdyu = wl_fixed_to_double(dy_unaccel) * g_sy;
+    if (pointer_forwarding() && g_cursor_shm) {
+        double bx = 0.0, by = 0.0;
+        if (t2k_cursor_shm_read(g_cursor_shm, &bx, &by)) {
+            double cx = bx + rdx;
+            double cy = by + rdy;
+            double max_x = g_inner_w > 1 ? (double)(g_inner_w - 1) : 0.0;
+            double max_y = g_inner_h > 1 ? (double)(g_inner_h - 1) : 0.0;
+            if (cx < 0.0) cx = 0.0;
+            if (cy < 0.0) cy = 0.0;
+            if (cx > max_x) cx = max_x;
+            if (cy > max_y) cy = max_y;
+            t2k_cursor_shm_write(g_cursor_shm, cx, cy);
+            send_nested_touch(T2K_NESTED_TOUCH_CURSOR, 0, 0.0, 0.0);
+        }
+    }
+    if (w->orig.relative_motion) {
+        w->orig.relative_motion(w->orig_data, rel, utime_hi, utime_lo,
+                                wl_fixed_from_double(rdx),
+                                wl_fixed_from_double(rdy),
+                                wl_fixed_from_double(rdxu),
+                                wl_fixed_from_double(rdyu));
+    }
+}
+
+static const struct zwp_relative_pointer_v1_listener relative_listener_wrapped = {
+    .relative_motion = relative_motion_w,
+};
 
 static void pointer_enter_w(void *d, struct wl_pointer *p, uint32_t serial,
                             struct wl_surface *surface, wl_fixed_t sx,
                             wl_fixed_t sy)
 {
     struct pointer_wrap *w = d;
+    w->check_release = surface && surface == w->touch_leave &&
+        surface == g_touch_surface && w->focus_seq == g_focus_seq;
+    w->enter_serial = serial;
+    w->touch_leave = NULL;
     if (g_is_labwc && g_hide_cursor) {
         union wl_argument args[4];
         memset(args, 0, sizeof(args));
@@ -364,6 +577,25 @@ static void pointer_enter_w(void *d, struct wl_pointer *p, uint32_t serial,
                                  NULL, wl_proxy_get_version((struct wl_proxy *)p),
                                  0, args);
     }
+    if (pointer_forwarding()) {
+        double hx = wl_fixed_to_double(scale_fixed(sx, g_sx));
+        double hy = wl_fixed_to_double(scale_fixed(sy, g_sy));
+        g_host_ptr_x = hx;
+        g_host_ptr_y = hy;
+        g_host_ptr_valid = true;
+        double cx = hx, cy = hy;
+        if (t2k_cursor_shm_read(g_cursor_shm, &cx, &cy)) {
+            /* Keep the inner seat pointer at the shared logical cursor on
+             * outer pointer enter; relative motion drives it afterwards. */
+        } else {
+            cx = hx;
+            cy = hy;
+        }
+        if (w->orig.enter)
+            w->orig.enter(w->orig_data, p, serial, surface,
+                          wl_fixed_from_double(cx), wl_fixed_from_double(cy));
+        return;
+    }
     if (w->orig.enter)
         w->orig.enter(w->orig_data, p, serial, surface,
                       scale_fixed(sx, g_sx), scale_fixed(sy, g_sy));
@@ -372,12 +604,57 @@ static void pointer_leave_w(void *d, struct wl_pointer *p, uint32_t serial,
                             struct wl_surface *surface)
 {
     struct pointer_wrap *w = d;
+    w->check_release = false;
+    w->touch_leave = NULL;
+    if (touch_forwarding() && g_outer_tl_active && g_outer_kb_focus &&
+        !w->buttons && surface == g_touch_surface && serial == g_touch_serial + 1u) {
+        w->touch_leave = surface;
+        w->focus_seq = g_focus_seq;
+    }
+    if (pointer_forwarding()) g_host_ptr_valid = false;
     if (w->orig.leave) w->orig.leave(w->orig_data, p, serial, surface);
 }
 static void pointer_motion_w(void *d, struct wl_pointer *p, uint32_t time,
                              wl_fixed_t sx, wl_fixed_t sy)
 {
     struct pointer_wrap *w = d;
+    w->check_release = false;
+    if (pointer_forwarding()) {
+        double hx = wl_fixed_to_double(scale_fixed(sx, g_sx));
+        double hy = wl_fixed_to_double(scale_fixed(sy, g_sy));
+        if (g_host_rel_wrapped) {
+            /* Outer relative-pointer events are authoritative. Forwarding
+             * absolute host coordinates as well would warp the inner cursor
+             * back toward the clamped host position and fight the relative
+             * stream. Keep only the absolute delta baseline for fallback. */
+            g_host_ptr_x = hx;
+            g_host_ptr_y = hy;
+            g_host_ptr_valid = true;
+            return;
+        }
+        /* Fallback for compositors without relative-pointer support. */
+        double dx = g_host_ptr_valid ? hx - g_host_ptr_x : 0.0;
+        double dy = g_host_ptr_valid ? hy - g_host_ptr_y : 0.0;
+        g_host_ptr_x = hx;
+        g_host_ptr_y = hy;
+        g_host_ptr_valid = true;
+        double cx = hx, cy = hy, bx = 0.0, by = 0.0;
+        if (t2k_cursor_shm_read(g_cursor_shm, &bx, &by)) {
+            cx = bx + dx;
+            cy = by + dy;
+            double max_x = g_inner_w > 1 ? (double)(g_inner_w - 1) : 0.0;
+            double max_y = g_inner_h > 1 ? (double)(g_inner_h - 1) : 0.0;
+            if (cx < 0.0) cx = 0.0;
+            if (cy < 0.0) cy = 0.0;
+            if (cx > max_x) cx = max_x;
+            if (cy > max_y) cy = max_y;
+            t2k_cursor_shm_write(g_cursor_shm, cx, cy);
+        }
+        if (w->orig.motion)
+            w->orig.motion(w->orig_data, p, time,
+                           wl_fixed_from_double(cx), wl_fixed_from_double(cy));
+        return;
+    }
     if (w->orig.motion)
         w->orig.motion(w->orig_data, p, time,
                        scale_fixed(sx, g_sx), scale_fixed(sy, g_sy));
@@ -386,6 +663,19 @@ static void pointer_button_w(void *d, struct wl_pointer *p, uint32_t serial,
                              uint32_t time, uint32_t button, uint32_t state)
 {
     struct pointer_wrap *w = d;
+    unsigned bit = button >= BTN_LEFT && button <= BTN_MIDDLE
+        ? 1u << (button - BTN_LEFT) : 0;
+    /* Never infer a press on enter alone. Repair only an unmatched release
+     * immediately following re-entry on the same focused output. A normal
+     * press, motion, focus change or another leave cancels the repair. */
+    if (w->check_release && bit && !w->buttons && w->orig.button &&
+        state == WL_POINTER_BUTTON_STATE_RELEASED && serial == w->enter_serial + 1u &&
+        w->focus_seq == g_focus_seq && g_outer_tl_active && g_outer_kb_focus &&
+        g_touch_surface)
+        w->orig.button(w->orig_data, p, serial, time, button, WL_POINTER_BUTTON_STATE_PRESSED);
+    w->check_release = false;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) w->buttons |= bit;
+    else w->buttons &= ~bit;
     if (w->orig.button)
         w->orig.button(w->orig_data, p, serial, time, button, state);
 }
@@ -438,6 +728,20 @@ static void toplevel_configure_w(void *d, struct xdg_toplevel *tl,
                                  struct wl_array *states)
 {
     struct toplevel_wrap *w = d;
+    bool activated = false, suspended = false;
+    if (states && states->data) {
+        const uint32_t *vals = (const uint32_t *)states->data;
+        size_t n = states->size / sizeof(uint32_t);
+        for (size_t i = 0; i < n; i++) {
+            if (vals[i] == XDG_TOPLEVEL_STATE_ACTIVATED) activated = true;
+            else if (vals[i] == XDG_TOPLEVEL_STATE_SUSPENDED) suspended = true;
+        }
+    }
+    bool tl_active = activated && !suspended;
+    if (tl_active != g_outer_tl_active) {
+        g_outer_tl_active = tl_active;
+        write_outer_focus();
+    }
     int32_t nw = width;
     int32_t nh = height;
     if (width > 0 && g_sx != 1.0) nw = (int32_t)llround((double)width * g_sx);
@@ -468,14 +772,86 @@ static void toplevel_wm_capabilities_w(void *d, struct xdg_toplevel *tl,
         w->orig.wm_capabilities(w->orig_data, tl, caps);
 }
 
+static void keyboard_keymap_w(void *d, struct wl_keyboard *k, uint32_t format,
+                               int32_t fd, uint32_t size)
+{
+    struct keyboard_wrap *w = d;
+    if (w->orig.keymap) w->orig.keymap(w->orig_data, k, format, fd, size);
+}
+static void keyboard_enter_w(void *d, struct wl_keyboard *k, uint32_t serial,
+                             struct wl_surface *surface, struct wl_array *keys)
+{
+    struct keyboard_wrap *w = d;
+    g_outer_kb_focus = true;
+    write_outer_focus();
+    if (w->orig.enter) w->orig.enter(w->orig_data, k, serial, surface, keys);
+}
+static void keyboard_leave_w(void *d, struct wl_keyboard *k, uint32_t serial,
+                             struct wl_surface *surface)
+{
+    struct keyboard_wrap *w = d;
+    g_outer_kb_focus = false;
+    write_outer_focus();
+    if (w->orig.leave) w->orig.leave(w->orig_data, k, serial, surface);
+}
+static void keyboard_key_w(void *d, struct wl_keyboard *k, uint32_t serial,
+                           uint32_t time, uint32_t key, uint32_t state)
+{
+    struct keyboard_wrap *w = d;
+    if (w->orig.key) w->orig.key(w->orig_data, k, serial, time, key, state);
+}
+static void keyboard_modifiers_w(void *d, struct wl_keyboard *k, uint32_t serial,
+                                 uint32_t depressed, uint32_t latched,
+                                 uint32_t locked, uint32_t group)
+{
+    struct keyboard_wrap *w = d;
+    if (w->orig.modifiers)
+        w->orig.modifiers(w->orig_data, k, serial, depressed, latched, locked, group);
+}
+static void keyboard_repeat_info_w(void *d, struct wl_keyboard *k,
+                                   int32_t rate, int32_t delay)
+{
+    struct keyboard_wrap *w = d;
+    if (w->orig.repeat_info) w->orig.repeat_info(w->orig_data, k, rate, delay);
+}
+
 int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void),
                           void *data)
 {
     init_real();
-    if ((!g_active && !g_hide_cursor) || !implementation)
+    if ((!g_active && !g_hide_cursor && !g_forward_input) || !implementation)
         return real_add_listener(proxy, implementation, data);
 
     const struct wl_interface *iface = wl_proxy_get_interface(proxy);
+    if (iface && strcmp(iface->name, "zwp_relative_pointer_v1") == 0 &&
+        g_is_labwc && g_forward_input) {
+        struct relative_wrap *w = calloc(1, sizeof(*w));
+        if (!w) return real_add_listener(proxy, implementation, data);
+        memcpy(&w->orig, implementation, sizeof(w->orig));
+        w->wrapped = w->orig;
+        w->orig_data = data;
+        w->wrapped.relative_motion = relative_motion_w;
+        g_host_rel_wrapped = true;
+        int rc = real_add_listener(proxy, (void (**)(void))&w->wrapped, w);
+        if (rc != 0) free(w);
+        return rc;
+    }
+    if (iface && strcmp(iface->name, "wl_keyboard") == 0) {
+        struct keyboard_wrap *w = calloc(1, sizeof(*w));
+        if (!w) return real_add_listener(proxy, implementation, data);
+        memcpy(&w->orig, implementation, sizeof(w->orig));
+        w->wrapped = w->orig;
+        w->orig_data = data;
+        w->wrapped.keymap = keyboard_keymap_w;
+        w->wrapped.enter = keyboard_enter_w;
+        w->wrapped.leave = keyboard_leave_w;
+        w->wrapped.key = keyboard_key_w;
+        w->wrapped.modifiers = keyboard_modifiers_w;
+        w->wrapped.repeat_info = keyboard_repeat_info_w;
+        int rc = real_add_listener(proxy, (void (**)(void))&w->wrapped, w);
+        if (rc != 0) free(w);
+        return rc;
+    }
     if (iface && strcmp(iface->name, "wl_touch") == 0) {
         struct touch_wrap *w = calloc(1, sizeof(*w));
         if (!w) return real_add_listener(proxy, implementation, data);

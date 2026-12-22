@@ -135,6 +135,11 @@ static char *parse_string_raw(struct parser *p)
                         free(buf); return NULL;
                     }
                 }
+                if (cp >= 0xdc00 && cp <= 0xdfff) {
+                    set_err(p, "lone low surrogate");
+                    free(buf);
+                    return NULL;
+                }
                 if (append_utf8(&buf, &len, &cap, cp) < 0) goto oom;
                 break;
             }
@@ -144,10 +149,31 @@ static char *parse_string_raw(struct parser *p)
                 return NULL;
             }
         } else {
-            if (append_utf8(&buf, &len, &cap, c) < 0) goto oom;
+            /* Raw JSON already contains UTF-8. Decode one complete scalar,
+             * not one Latin-1 character per byte of a multibyte label. */
+            unsigned cp = c;
+            if (c >= 0x80) {
+                if (c < 0xc2 || c > 0xf4) goto invalid_utf8;
+                int more = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+                cp &= 0x7f >> (more + 1);
+                for (int i = 0; i < more; i++) {
+                    unsigned char next = (unsigned char)p->s[p->pos];
+                    if ((next & 0xc0) != 0x80) goto invalid_utf8;
+                    p->pos++;
+                    cp = (cp << 6) | (next & 0x3f);
+                }
+                if ((more == 2 && cp < 0x800) || (more == 3 && cp < 0x10000) ||
+                    (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
+                    goto invalid_utf8;
+            }
+            if (append_utf8(&buf, &len, &cap, cp) < 0) goto oom;
         }
     }
     set_err(p, "unterminated string");
+    free(buf);
+    return NULL;
+invalid_utf8:
+    set_err(p, "invalid UTF-8 in string");
     free(buf);
     return NULL;
 oom:
@@ -207,6 +233,7 @@ static struct json_value *parse_object(struct parser *p)
         }
         p->pos++;
         skip_ws(p);
+        size_t value_start = p->pos;
         struct json_value *v = parse_value(p);
         if (!v) { free(key); json_free(obj); return NULL; }
         if (obj->u.object.count == obj->u.object.cap) {
@@ -222,6 +249,8 @@ static struct json_value *parse_object(struct parser *p)
         }
         obj->u.object.pairs[obj->u.object.count].key = key;
         obj->u.object.pairs[obj->u.object.count].value = v;
+        obj->u.object.pairs[obj->u.object.count].value_start = value_start;
+        obj->u.object.pairs[obj->u.object.count].value_end = p->pos;
         obj->u.object.count++;
         skip_ws(p);
         char c = p->s[p->pos];

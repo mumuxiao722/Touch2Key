@@ -37,4 +37,14 @@ void t2k_self_dir(char *buf, size_t buflen);
 /* Parse "WxH" resolution; returns 0 on success. */
 int t2k_parse_resolution(const char *s, int *w, int *h);
 
+/* True when the current process credentials include the named system group. */
+bool t2k_user_in_group(const char *name);
+/* True when the current process credentials include the system uinput group. */
+bool t2k_user_in_uinput_group(void);
+/* Format an open failure, adding a group-membership hint on EACCES/EPERM. */
+void t2k_format_group_open_error(char *buf, size_t len, const char *what,
+                                 const char *group, int err);
+void t2k_format_uinput_open_error(char *buf, size_t len,
+                                  const char *what, int err);
+
 #endif

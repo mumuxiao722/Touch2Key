@@ -25,6 +25,10 @@ void t2k_state_init(struct t2k_state *st, const struct t2k_config *cfg)
 {
     memset(st, 0, sizeof(*st));
     pthread_mutex_init(&st->lock, NULL);
+    st->menu = (struct t2k_control){
+        .type = CTL_BUTTON, .action_name = "open_menu", .draggable = true,
+        .layer_index = -1, .rect = {.w = .064, .h = .064}
+    };
     st->orient_idx = cfg->n_orientations > 0 ? 0 : -1;
     for (int oi = 0; oi < cfg->n_orientations; oi++) {
         const struct t2k_orientation *o = &cfg->orientations[oi];
@@ -50,12 +54,15 @@ void t2k_state_destroy(struct t2k_state *st)
     pthread_mutex_destroy(&st->lock);
 }
 
-bool t2k_layer_visible(const struct t2k_orientation *o, int layer_idx, int current_layer)
+bool t2k_control_visible(const struct t2k_control *ctl, bool camera)
+{
+    return t2k_scene_matches(ctl->visibility, camera);
+}
+
+bool t2k_layer_visible(const struct t2k_orientation *o, int layer_idx, int current_layer, bool camera)
 {
     if (layer_idx < 0 || layer_idx >= o->n_layers) return false;
-    const struct t2k_layer *l = &o->layers[layer_idx];
-    if (l->visible_trigger_layer < 0) return true;
-    return l->visible_trigger_layer == current_layer;
+    return t2k_layer_matches(&o->layers[layer_idx], current_layer, camera);
 }
 
 int t2k_rt_find_ctl(const struct t2k_orientation *o, const struct t2k_orient_rt *rt,
@@ -69,11 +76,31 @@ int t2k_rt_find_ctl(const struct t2k_orientation *o, const struct t2k_orient_rt 
     return idx;
 }
 
+static void position_menu(struct t2k_state *st, int w, int h, double x, double y)
+{
+    if (w <= 0 || h <= 0) return;
+    struct t2k_rect_n *r = &st->menu.rect;
+    double edge = fmin(w, h);
+    double mx = 1 - r->w * edge / w, my = 1 - r->h * edge / h;
+    r->x = st->menu_moved ? fmax(0, fmin(mx, x)) : mx * .5;
+    r->y = st->menu_moved ? fmax(0, fmin(my, y)) : .012 * edge / h;
+}
+
+void t2k_state_move_menu(struct t2k_state *st, double x, double y)
+{
+    pthread_mutex_lock(&st->lock);
+    st->menu_moved = true;
+    position_menu(st, st->screen_w, st->screen_h, x, y);
+    st->seq++;
+    pthread_mutex_unlock(&st->lock);
+}
+
 void t2k_state_set_screen(struct t2k_state *st, const struct t2k_config *cfg, int w, int h)
 {
     pthread_mutex_lock(&st->lock);
     int new_oi = t2k_config_orientation_index(cfg, w, h);
     if (st->screen_w != w || st->screen_h != h || st->orient_idx != new_oi) {
+        position_menu(st, w, h, st->menu.rect.x, st->menu.rect.y);
         st->screen_w = w;
         st->screen_h = h;
         st->orient_idx = new_oi;
@@ -103,12 +130,23 @@ void t2k_state_snapshot(struct t2k_state *st, const struct t2k_config *cfg, stru
     }
     const struct t2k_orientation *o = &cfg->orientations[oi];
     const struct t2k_orient_rt *rt = &st->orients[oi];
+    snap->menu.cfg = &st->menu;
+    t2k_ctl_rect(&st->menu, snap->w, snap->h, &snap->menu.rx, &snap->menu.ry,
+                 &snap->menu.rw, &snap->menu.rh);
+    snap->controls_hidden = st->controls_hidden;
     snap->n_layers = o->n_layers;
     int cur = st->current_layer[oi];
     for (int li = 0; li < o->n_layers; li++) {
-        snap->layer_visible[li] = t2k_layer_visible(o, li, cur);
+        snap->layer_visible[li] = t2k_layer_visible(o, li, cur, st->camera);
         int first = rt->layer_first[li];
         for (int ci = 0; ci < rt->layer_count[li]; ci++) {
+            const struct t2k_control *ctl_cfg = &o->layers[li].controls[ci];
+            bool fixed_gui = !strcmp(ctl_cfg->action_name, "toggle_gui");
+            if (st->controls_hidden) {
+                if (!fixed_gui) continue;
+            } else if (!t2k_control_visible(ctl_cfg, st->camera)) {
+                continue;
+            }
             int ridx = first + ci;
             if (snap->n_controls >= T2K_MAX_CONTROLS) break;
             struct t2k_snap_ctl *sc = &snap->ctls[snap->n_controls++];
@@ -122,8 +160,6 @@ void t2k_state_snapshot(struct t2k_state *st, const struct t2k_config *cfg, stru
             sc->canceled_count = cr->canceled_count;
             sc->joy_active = cr->joy_active;
             sc->dpad_active = cr->dpad_active;
-            sc->base_nx = cr->base_nx;
-            sc->base_ny = cr->base_ny;
             sc->knob_dx = cr->knob_dx;
             sc->knob_dy = cr->knob_dy;
             sc->dir_x = cr->dir_x;
