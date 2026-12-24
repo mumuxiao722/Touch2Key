@@ -586,8 +586,7 @@ static unsigned int g_ctl_cache_evict;
 
 static bool cache_is_joystick_base(const struct t2k_snap_ctl *sc)
 {
-    return sc->cfg->type == CTL_JOYSTICK &&
-           sc->cfg->action.kind != ACT_WASD;
+    return sc->cfg->type == CTL_JOYSTICK;
 }
 
 static struct ctl_cache *cache_entry(const struct t2k_control *cfg)
@@ -756,6 +755,121 @@ static void render_control_cached(struct fb *fb, const struct t2k_snap_ctl *sc)
     if (joystick_base) draw_joystick_knob(fb, sc);
 }
 
+struct render_rect {
+    int x0, y0, x1, y1;
+    bool valid;
+};
+
+static bool control_visible_in_snap(const struct t2k_snap *snap,
+                                    const struct t2k_snap_ctl *sc)
+{
+    if (!sc->cfg || sc->layer_idx < 0 || sc->layer_idx >= snap->n_layers)
+        return false;
+    bool fixed_gui = !strcmp(sc->cfg->action_name, "toggle_gui");
+    return snap->layer_visible[sc->layer_idx] ||
+           (snap->controls_hidden && fixed_gui);
+}
+
+static bool control_bounds(const struct t2k_snap_ctl *sc, int w, int h,
+                           struct render_rect *r)
+{
+    int x0 = (int)floor(sc->rx) - 4;
+    int y0 = (int)floor(sc->ry) - 4;
+    int x1 = (int)ceil(sc->rx + sc->rw) + 4;
+    int y1 = (int)ceil(sc->ry + sc->rh) + 4;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    if (x1 <= x0 || y1 <= y0) return false;
+    *r = (struct render_rect){ x0, y0, x1, y1, true };
+    return true;
+}
+
+static bool menu_bounds(const struct t2k_snap_ctl *m, int w, int h,
+                        struct render_rect *r)
+{
+    if (!m->cfg || m->rw <= 0 || m->rh <= 0) return false;
+    return control_bounds(m, w, h, r);
+}
+
+static void rect_union(struct render_rect *dst, const struct render_rect *src)
+{
+    if (!src->valid) return;
+    if (!dst->valid) {
+        *dst = *src;
+        return;
+    }
+    if (src->x0 < dst->x0) dst->x0 = src->x0;
+    if (src->y0 < dst->y0) dst->y0 = src->y0;
+    if (src->x1 > dst->x1) dst->x1 = src->x1;
+    if (src->y1 > dst->y1) dst->y1 = src->y1;
+}
+
+static bool rect_intersects(const struct render_rect *a,
+                            const struct render_rect *b)
+{
+    return a->valid && b->valid &&
+           a->x0 < b->x1 && b->x0 < a->x1 &&
+           a->y0 < b->y1 && b->y0 < a->y1;
+}
+
+static bool ctl_same_visual(const struct t2k_snap_ctl *a,
+                            const struct t2k_snap_ctl *b)
+{
+    if (!a->cfg || !b->cfg) return a->cfg == b->cfg;
+    if (a->rx != b->rx || a->ry != b->ry || a->rw != b->rw || a->rh != b->rh)
+        return false;
+    const struct t2k_control *ca = a->cfg, *cb = b->cfg;
+    if (ca->type != cb->type || ca->action.kind != cb->action.kind ||
+        ca->corners != cb->corners || ca->has_corners != cb->has_corners ||
+        ca->bold != cb->bold || ca->italic != cb->italic ||
+        ca->text_align != cb->text_align ||
+        ca->text_rotation != cb->text_rotation ||
+        strcmp(ca->label, cb->label) != 0)
+        return false;
+    if (ca->type == CTL_JOYSTICK)
+        return a->knob_dx == b->knob_dx && a->knob_dy == b->knob_dy &&
+               a->joy_active == b->joy_active;
+    return (a->press_count > 0) == (b->press_count > 0) &&
+           (a->tp_count > 0) == (b->tp_count > 0) &&
+           a->dir_x == b->dir_x && a->dir_y == b->dir_y;
+}
+
+static bool snap_requires_full(const struct t2k_snap *a,
+                               const struct t2k_snap *b, int w, int h)
+{
+    if (!a || a->w != b->w || a->h != b->h || b->w != w || b->h != h ||
+        a->orient_idx != b->orient_idx || a->n_layers != b->n_layers ||
+        a->n_controls != b->n_controls ||
+        a->controls_hidden != b->controls_hidden)
+        return true;
+    for (int li = 0; li < b->n_layers; li++)
+        if (a->layer_visible[li] != b->layer_visible[li]) return true;
+    for (int i = 0; i < b->n_controls; i++)
+        if (a->ctls[i].cfg != b->ctls[i].cfg ||
+            a->ctls[i].layer_idx != b->ctls[i].layer_idx)
+            return true;
+    return false;
+}
+
+static void draw_menu(struct fb *fb, const struct t2k_snap_ctl *m)
+{
+    if (!m->cfg || m->rw <= 0 || m->rh <= 0) return;
+    double size = fmin(m->rw, m->rh);
+    double x = m->rx + m->rw * .5, y = m->ry + m->rh * .5;
+    double bar = fmax(2, size * .046);
+    double radius = fmin(m->rh * .22, m->rw * .35);
+    uint32_t white = col_rgba(255, 255, 255, .98);
+    fill_round_rect(fb, m->rx, m->ry, m->rw, m->rh, radius,
+                    col_rgba(48, 48, 48, .69), 15);
+    stroke_round_rect(fb, m->rx, m->ry, m->rw, m->rh, radius,
+                      fmax(1, size * .018), col_rgba(255, 255, 255, .44), 15);
+    for (int j = -1; j <= 1; j++)
+        fill_round_rect(fb, x - size * .20, y + j * size * .125 - bar * .5,
+                        size * .40, bar, bar * .5, white, 15);
+}
+
 void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int h)
 {
     if (!snap || !pixels || w <= 0 || h <= 0) return;
@@ -772,26 +886,98 @@ void t2k_render_frame_on_clear_buffer(const struct t2k_snap *snap, uint32_t *pix
     struct fb fb = { .px = pixels, .w = w, .h = h };
     for (int i = 0; i < snap->n_controls; i++) {
         const struct t2k_snap_ctl *sc = &snap->ctls[i];
-        if (sc->layer_idx < 0 || sc->layer_idx >= snap->n_layers) continue;
-        bool fixed_gui = !strcmp(sc->cfg->action_name, "toggle_gui");
-        if (!snap->layer_visible[sc->layer_idx] &&
-            !(snap->controls_hidden && fixed_gui)) continue;
+        if (!control_visible_in_snap(snap, sc)) continue;
         render_control_cached(&fb, sc);
     }
     /* Draw after every layout control, without a font or a translated label. */
-    const struct t2k_snap_ctl *m = &snap->menu;
-    if (m->cfg && m->rw > 0 && m->rh > 0) {
-        double size = fmin(m->rw, m->rh);
-        double x = m->rx + m->rw * .5, y = m->ry + m->rh * .5;
-        double bar = fmax(2, size * .046);
-        double radius = fmin(m->rh * .22, m->rw * .35);
-        uint32_t white = col_rgba(255, 255, 255, .98);
-        fill_round_rect(&fb, m->rx, m->ry, m->rw, m->rh, radius,
-                        col_rgba(48, 48, 48, .69), 15);
-        stroke_round_rect(&fb, m->rx, m->ry, m->rw, m->rh, radius,
-                          fmax(1, size * .018), col_rgba(255, 255, 255, .44), 15);
-        for (int j = -1; j <= 1; j++)
-            fill_round_rect(&fb, x - size * .20, y + j * size * .125 - bar * .5,
-                            size * .40, bar, bar * .5, white, 15);
+    draw_menu(&fb, &snap->menu);
+}
+
+bool t2k_render_frame_delta(const struct t2k_snap *prev,
+                            const struct t2k_snap *cur,
+                            uint32_t *pixels, int w, int h,
+                            int *dx, int *dy, int *dw, int *dh)
+{
+    if (!cur || !pixels || w <= 0 || h <= 0) return false;
+    if (dx) *dx = 0;
+    if (dy) *dy = 0;
+    if (dw) *dw = 0;
+    if (dh) *dh = 0;
+    if (snap_requires_full(prev, cur, w, h)) {
+        memset(pixels, 0, (size_t)w * (size_t)h * 4);
+        t2k_render_frame_on_clear_buffer(cur, pixels, w, h);
+        if (dx) *dx = 0;
+        if (dy) *dy = 0;
+        if (dw) *dw = w;
+        if (dh) *dh = h;
+        return true;
     }
+    struct render_rect dirty = {0};
+    for (int i = 0; i < cur->n_controls; i++) {
+        const struct t2k_snap_ctl *a = &prev->ctls[i];
+        const struct t2k_snap_ctl *b = &cur->ctls[i];
+        if (ctl_same_visual(a, b)) continue;
+        struct render_rect ra, rb;
+        if (control_bounds(a, w, h, &ra)) rect_union(&dirty, &ra);
+        if (control_bounds(b, w, h, &rb)) rect_union(&dirty, &rb);
+    }
+    {
+        struct render_rect ra, rb;
+        bool ha = menu_bounds(&prev->menu, w, h, &ra);
+        bool hb = menu_bounds(&cur->menu, w, h, &rb);
+        if (ha != hb ||
+            (ha && (prev->menu.rx != cur->menu.rx ||
+                    prev->menu.ry != cur->menu.ry ||
+                    prev->menu.rw != cur->menu.rw ||
+                    prev->menu.rh != cur->menu.rh))) {
+            if (ha) rect_union(&dirty, &ra);
+            if (hb) rect_union(&dirty, &rb);
+        }
+    }
+    if (!dirty.valid) return false;
+    /* Every control intersecting the dirty rectangle must be fully redrawn
+     * because control caches contain alpha and blend once over a cleared
+     * background. Grow the rectangle until it covers all such controls. */
+    for (;;) {
+        struct render_rect before = dirty;
+        for (int i = 0; i < cur->n_controls; i++) {
+            const struct t2k_snap_ctl *sc = &cur->ctls[i];
+            if (!control_visible_in_snap(cur, sc)) continue;
+            struct render_rect r;
+            if (!control_bounds(sc, w, h, &r) || !rect_intersects(&r, &dirty))
+                continue;
+            rect_union(&dirty, &r);
+        }
+        struct render_rect mr;
+        if (menu_bounds(&cur->menu, w, h, &mr) &&
+            rect_intersects(&mr, &dirty))
+            rect_union(&dirty, &mr);
+        if (dirty.x0 == before.x0 && dirty.y0 == before.y0 &&
+            dirty.x1 == before.x1 && dirty.y1 == before.y1)
+            break;
+    }
+    text_backend_init();
+    g_cr = NULL;
+    g_cr_surface = NULL;
+    struct fb fb = { .px = pixels, .w = w, .h = h };
+    for (int y = dirty.y0; y < dirty.y1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)w + (size_t)dirty.x0;
+        memset(row, 0, (size_t)(dirty.x1 - dirty.x0) * sizeof(uint32_t));
+    }
+    for (int i = 0; i < cur->n_controls; i++) {
+        const struct t2k_snap_ctl *sc = &cur->ctls[i];
+        if (!control_visible_in_snap(cur, sc)) continue;
+        struct render_rect r;
+        if (!control_bounds(sc, w, h, &r) || !rect_intersects(&r, &dirty))
+            continue;
+        render_control_cached(&fb, sc);
+    }
+    struct render_rect mr;
+    if (menu_bounds(&cur->menu, w, h, &mr) && rect_intersects(&mr, &dirty))
+        draw_menu(&fb, &cur->menu);
+    if (dx) *dx = dirty.x0;
+    if (dy) *dy = dirty.y0;
+    if (dw) *dw = dirty.x1 - dirty.x0;
+    if (dh) *dh = dirty.y1 - dirty.y0;
+    return true;
 }

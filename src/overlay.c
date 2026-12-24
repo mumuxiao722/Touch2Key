@@ -62,6 +62,11 @@ static bool input_region_is_full(const struct t2k_overlay *ov)
            ov->forward_touch || ov->direct_touch;
 }
 
+struct ovl_rect {
+    int x0, y0, x1, y1;
+    bool valid;
+};
+
 struct shm_buf {
     struct t2k_overlay *ov;
     struct wl_buffer *buffer;
@@ -69,7 +74,41 @@ struct shm_buf {
     size_t size;
     int w, h;
     int slot;
+    bool persistent;
+    bool in_flight;
+    bool synced;
+    struct ovl_rect stale;
 };
+
+static void ovl_rect_union(struct ovl_rect *dst, const struct ovl_rect *src)
+{
+    if (!src->valid) return;
+    if (!dst->valid) {
+        *dst = *src;
+        return;
+    }
+    if (src->x0 < dst->x0) dst->x0 = src->x0;
+    if (src->y0 < dst->y0) dst->y0 = src->y0;
+    if (src->x1 > dst->x1) dst->x1 = src->x1;
+    if (src->y1 > dst->y1) dst->y1 = src->y1;
+}
+
+static void ovl_copy_rect(uint32_t *dst, int dst_w,
+                          const uint32_t *src, int src_w,
+                          const struct ovl_rect *r, int max_w, int max_h)
+{
+    if (!r->valid) return;
+    int x0 = r->x0 < 0 ? 0 : r->x0;
+    int y0 = r->y0 < 0 ? 0 : r->y0;
+    int x1 = r->x1 > max_w ? max_w : r->x1;
+    int y1 = r->y1 > max_h ? max_h : r->y1;
+    if (x1 <= x0 || y1 <= y0) return;
+    size_t bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
+    for (int y = y0; y < y1; y++) {
+        memcpy(dst + (size_t)y * (size_t)dst_w + (size_t)x0,
+               src + (size_t)y * (size_t)src_w + (size_t)x0, bytes);
+    }
+}
 
 struct ovl_wl_output {
     struct t2k_overlay *ov;
@@ -91,6 +130,10 @@ static void free_buf(struct shm_buf *b)
     if (b->data) munmap(b->data, b->size);
     if (b->ov && b->slot >= 0 && b->slot < OVL_MAX_BUFS && b->ov->bufs[b->slot] == b)
         b->ov->bufs[b->slot] = NULL;
+    if (b->ov) {
+        for (int i = 0; i < 2; i++)
+            if (b->ov->main_bufs[i] == b) b->ov->main_bufs[i] = NULL;
+    }
     free(b);
 }
 
@@ -98,6 +141,10 @@ static void buf_release(void *data, struct wl_buffer *buffer)
 {
     (void)buffer;
     struct shm_buf *b = data;
+    if (b && b->persistent) {
+        b->in_flight = false;
+        return;
+    }
     free_buf(b);
 }
 
@@ -110,6 +157,15 @@ static void destroy_buffers(struct t2k_overlay *ov)
     for (int i = 0; i < OVL_MAX_BUFS; i++) {
         if (ov->bufs[i]) free_buf(ov->bufs[i]);
     }
+    ov->main_bufs[0] = NULL;
+    ov->main_bufs[1] = NULL;
+    free(ov->master_px);
+    ov->master_px = NULL;
+    ov->master_size = 0;
+    ov->master_w = ov->master_h = 0;
+    ov->master_have_snap = false;
+    ov->master_editing_clean = false;
+    ov->force_full_redraw = true;
 }
 
 /* A fresh wl_buffer is created for every rendered frame because some
@@ -294,6 +350,12 @@ static void commit_pointer_region(struct t2k_overlay *ov)
     if (!ov || !ov->pointer_region_pending || !ov->configured ||
         ov->closed || ov->failed || !ov->state || !ov->cfg || !ov->surface)
         return;
+    if (ov->nested_input || ov->editing) {
+        /* The input region is permanently empty in these modes; recomitting
+         * it for every pointer-hole move stalls the input loop for nothing. */
+        ov->pointer_region_pending = false;
+        return;
+    }
     struct t2k_snap snap;
     struct t2k_snap *sp = NULL;
     if (!input_region_is_full(ov)) {
@@ -3153,10 +3215,85 @@ void t2k_overlay_poll_soft_cursor(struct t2k_overlay *ov)
 static void render_now(struct t2k_overlay *ov)
 {
     if (!ov->configured || ov->closed || ov->failed || ov->width <= 0 || ov->height <= 0) return;
-    struct shm_buf *b = create_buffer(ov, ov->width, ov->height);
+    size_t need = (size_t)ov->width * (size_t)ov->height * sizeof(uint32_t);
+    if (!ov->master_px || ov->master_size != need ||
+        ov->master_w != ov->width || ov->master_h != ov->height) {
+        free(ov->master_px);
+        ov->master_px = malloc(need);
+        if (!ov->master_px) {
+            ov->master_size = 0;
+            ov->pending_redraw = true;
+            return;
+        }
+        ov->master_size = need;
+        ov->master_w = ov->width;
+        ov->master_h = ov->height;
+        ov->master_have_snap = false;
+        ov->master_editing_clean = false;
+    }
+    struct shm_buf *b0 = (struct shm_buf *)ov->main_bufs[0];
+    struct shm_buf *b1 = (struct shm_buf *)ov->main_bufs[1];
+    if ((b0 && (b0->w != ov->width || b0->h != ov->height)) ||
+        (b1 && (b1->w != ov->width || b1->h != ov->height))) {
+        struct shm_buf *bs[2] = { b0, b1 };
+        for (int i = 0; i < 2; i++) {
+            if (bs[i] && bs[i]->in_flight) {
+                ov->pending_redraw = true;
+                return;
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            if (bs[i]) free_buf(bs[i]);
+        }
+        b0 = b1 = NULL;
+    }
+    if (!b0) {
+        for (int i = 0; i < 2; i++) {
+            struct shm_buf *nb = create_buffer(ov, ov->width, ov->height);
+            if (!nb) break;
+            nb->persistent = true;
+            ov->main_bufs[i] = nb;
+        }
+        b0 = (struct shm_buf *)ov->main_bufs[0];
+        b1 = (struct shm_buf *)ov->main_bufs[1];
+        if (!b0) {
+            ov->pending_redraw = true;
+            return;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (ov->main_bufs[i]) continue;
+        struct shm_buf *nb = create_buffer(ov, ov->width, ov->height);
+        if (!nb) break;
+        nb->persistent = true;
+        ov->main_bufs[i] = nb;
+    }
+    struct shm_buf *b = NULL;
+    int slot = -1;
+    int first = ov->cur_buf & 1;
+    for (int k = 0; k < 2; k++) {
+        int idx = (first + k) & 1;
+        struct shm_buf *cand = (struct shm_buf *)ov->main_bufs[idx];
+        if (cand && !cand->in_flight) {
+            b = cand;
+            slot = idx;
+            break;
+        }
+    }
     if (!b) {
         ov->pending_redraw = true;
         return;
+    }
+    if (ov->force_full_redraw) {
+        ov->master_have_snap = false;
+        ov->master_editing_clean = false;
+        for (int i = 0; i < 2; i++) {
+            struct shm_buf *cand = (struct shm_buf *)ov->main_bufs[i];
+            if (!cand) continue;
+            cand->synced = false;
+            cand->stale.valid = false;
+        }
+        ov->force_full_redraw = false;
     }
     struct t2k_snap snap;
     t2k_state_snapshot(ov->state, ov->cfg, &snap);
@@ -3164,17 +3301,64 @@ static void render_now(struct t2k_overlay *ov)
         snap.w = ov->width;
         snap.h = ov->height;
     }
-    /* create_buffer uses a new zero-filled memfd. Avoid faulting every
-     * transparent page on the input thread just to clear it again. */
-    if (!ov->editing)
-        t2k_render_frame_on_clear_buffer(&snap, b->data, ov->width, ov->height);
-    apply_input_region(ov, &snap);
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    bool changed = false;
+    uint32_t *master = ov->master_px;
+    if (ov->editing) {
+        if (!ov->master_editing_clean) {
+            memset(master, 0, need);
+            dx = 0; dy = 0; dw = ov->width; dh = ov->height;
+            ov->master_have_snap = false;
+            ov->master_editing_clean = true;
+            changed = true;
+        }
+    } else if (!ov->master_have_snap || ov->master_editing_clean) {
+        ov->master_editing_clean = false;
+        changed = t2k_render_frame_delta(NULL, &snap, master,
+                                         ov->width, ov->height,
+                                         &dx, &dy, &dw, &dh);
+        ov->master_snap = snap;
+        ov->master_have_snap = true;
+    } else {
+        changed = t2k_render_frame_delta(&ov->master_snap, &snap, master,
+                                         ov->width, ov->height,
+                                         &dx, &dy, &dw, &dh);
+        ov->master_snap = snap;
+    }
     ov->pending_redraw = false;
+    if (!changed) {
+        if (ov->pointer_region_pending)
+            commit_pointer_region(ov);
+        return;
+    }
+    struct ovl_rect dirty = { dx, dy, dx + dw, dy + dh, dw > 0 && dh > 0 };
+    struct ovl_rect full = { 0, 0, ov->width, ov->height, true };
+    for (int i = 0; i < 2; i++) {
+        struct shm_buf *cand = (struct shm_buf *)ov->main_bufs[i];
+        if (!cand) continue;
+        if (cand->in_flight) {
+            ovl_rect_union(&cand->stale, &dirty);
+            continue;
+        }
+        struct ovl_rect upd = cand->stale;
+        ovl_rect_union(&upd, &dirty);
+        if (!cand->synced)
+            ovl_copy_rect(cand->data, ov->width, master, ov->width,
+                          &full, ov->width, ov->height);
+        else
+            ovl_copy_rect(cand->data, ov->width, master, ov->width,
+                          &upd, ov->width, ov->height);
+        cand->synced = true;
+        cand->stale.valid = false;
+    }
+    ov->cur_buf = slot ^ 1;
+    apply_input_region(ov, &snap);
     if (ov->viewport)
         wp_viewport_set_destination((struct wp_viewport *)ov->viewport,
                                     ov->surface_w, ov->surface_h);
     wl_surface_attach((struct wl_surface *)ov->surface, b->buffer, 0, 0);
-    wl_surface_damage_buffer((struct wl_surface *)ov->surface, 0, 0, ov->width, ov->height);
+    wl_surface_damage_buffer((struct wl_surface *)ov->surface, dx, dy, dw, dh);
+    b->in_flight = true;
     wl_surface_commit((struct wl_surface *)ov->surface);
     wl_display_flush((struct wl_display *)ov->display);
     ov->pointer_region_pending = false;

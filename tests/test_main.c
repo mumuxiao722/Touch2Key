@@ -1437,6 +1437,120 @@ static void test_renderer(void)
     t2k_config_free(&cfg2);
 }
 
+static void check_delta_frame(const struct t2k_snap *prev,
+                             const struct t2k_snap *cur,
+                             uint32_t *px, uint32_t *full,
+                             int w, int h, const char *what,
+                             bool expect_partial)
+{
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    bool changed = t2k_render_frame_delta(prev, cur, px, w, h,
+                                          &dx, &dy, &dw, &dh);
+    memset(full, 0, (size_t)w * (size_t)h * sizeof(*full));
+    t2k_render_frame(cur, full, w, h);
+    CHECK(changed, "%s delta reports visual change", what);
+    CHECK(memcmp(px, full, (size_t)w * (size_t)h * sizeof(*px)) == 0,
+          "%s delta pixels match full render", what);
+    CHECK(dx >= 0 && dy >= 0 && dx + dw <= w && dy + dh <= h &&
+          dw > 0 && dh > 0, "%s delta rect valid (%d,%d %dx%d)",
+          what, dx, dy, dw, dh);
+    if (expect_partial)
+        CHECK(dw * dh < w * h, "%s delta only damages changed area (%dx%d)", what, dw, dh);
+}
+
+static void test_renderer_delta(void)
+{
+    struct test_env e;
+    env_init(&e, test_layout_json, 1000, 500, false);
+    struct t2k_snap prev, cur;
+    t2k_state_snapshot(&e.state, &e.cfg, &prev);
+    uint32_t *px = calloc((size_t)prev.w * prev.h, sizeof(*px));
+    uint32_t *full = calloc((size_t)prev.w * prev.h, sizeof(*full));
+    CHECK(px && full, "delta render buffers allocated");
+    if (!px || !full) { free(px); free(full); env_free(&e); return; }
+    t2k_render_frame(&prev, px, prev.w, prev.h);
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    CHECK(!t2k_render_frame_delta(&prev, &prev, px, prev.w, prev.h,
+                                  &dx, &dy, &dw, &dh),
+          "identical snapshot produces no overlay frame");
+
+    touch_down(&e, 0, 850, 350, 900, 1000, 500, 15000);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "button press", true);
+    prev = cur;
+
+    touch_down(&e, 1, 95, 350, 901, 1000, 500, 15010);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "joystick activation", true);
+    prev = cur;
+    touch_move(&e, 1, 165, 355, 1000, 500, 15020);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "joystick drag", true);
+    prev = cur;
+
+    touch_up(&e, 1, 15030);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "joystick release", true);
+    prev = cur;
+    touch_up(&e, 0, 15040);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "button release", true);
+    prev = cur;
+
+    t2k_state_move_menu(&e.state, 0.2, 0.8);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "menu move", true);
+    prev = cur;
+
+    touch_down(&e, 2, 825, 75, 902, 1000, 500, 15050);
+    touch_up(&e, 2, 15055);
+    t2k_state_snapshot(&e.state, &e.cfg, &cur);
+    check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                      "layer switch", false);
+
+    free(px);
+    free(full);
+    env_free(&e);
+}
+
+static void test_wasd_joystick_render(void)
+{
+    const char *json =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,"
+        "\"controllers\":[{\"id\":\"kbd0\",\"type\":\"keyboard\",\"backend\":\"uinput\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\","
+        "\"visible_when\":\"always\",\"controls\":[{\"id\":\"wasd_joy\",\"uuid\":\"u1\","
+        "\"type\":\"joystick\",\"rect\":{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2},"
+        "\"bind\":{\"device\":\"kbd0\",\"semantic\":\"wasd\"}}]}]}}}";
+    char err[256] = "";
+    struct t2k_config cfg;
+    CHECK(t2k_config_parse(json, &cfg, err, sizeof(err)) == 0,
+          "parse wasd layout: %s", err);
+    struct t2k_state st;
+    t2k_state_init(&st, &cfg);
+    t2k_state_set_screen(&st, &cfg, 1000, 500);
+    struct t2k_snap snap;
+    t2k_state_snapshot(&st, &cfg, &snap);
+    uint32_t *px = calloc((size_t)snap.w * snap.h, sizeof(*px));
+    CHECK(px != NULL, "wasd render alloc");
+    if (px) {
+        t2k_render_frame(&snap, px, snap.w, snap.h);
+        /* rect: x=100..200, y=50..150; joystick centre has the white knob. */
+        uint32_t c = px[100 * snap.w + 150];
+        CHECK((c >> 24) > 200 && (c & 0xff) > 150,
+              "wasd joystick renders as analog stick with centred knob (0x%08x)", c);
+        free(px);
+    }
+    t2k_state_destroy(&st);
+    t2k_config_free(&cfg);
+}
+
 static void test_default_layout_render_sizes(void)
 {
     char err[512] = "";
@@ -1785,6 +1899,8 @@ int main(void)
     test_output_trigger_hat_and_release_all();
     test_focus_release_preserves_touchpad();
     test_renderer();
+    test_renderer_delta();
+    test_wasd_joystick_render();
     test_default_layout_render_sizes();
     test_backend_selection();
     if (g_failures) {

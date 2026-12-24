@@ -1564,6 +1564,7 @@ static void edit_apply(struct inner_runtime *rt, const struct t2k_config *next, 
     rt->overlay.gate_discard_before_us = t2k_mono_us();
     t2k_overlay_reset_touch_state(&rt->overlay);
     rt->overlay.pending_redraw = true;
+    rt->overlay.force_full_redraw = true;
     t2k_state_destroy(&rt->state);
     rt->cfg = *next;
     t2k_haptic_set_enabled(rt->cfg.vibration);

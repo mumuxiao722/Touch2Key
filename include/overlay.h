@@ -250,7 +250,15 @@ struct t2k_overlay {
     bool gate_overflow;
     struct t2k_overlay_gate_cb gate_cbs[T2K_OVERLAY_GATE_FRAMES];
     void *bufs[8];
+    void *main_bufs[2];
+    bool force_full_redraw;
     int cur_buf;
+    uint32_t *master_px;
+    size_t master_size;
+    int master_w, master_h;
+    struct t2k_snap master_snap;
+    bool master_have_snap;
+    bool master_editing_clean;
     int width, height;          /* native-pixel layout/render canvas */
     int surface_w, surface_h;   /* compositor logical surface size */
     bool configured;
