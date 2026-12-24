@@ -121,6 +121,133 @@ def native_canvas(window, canvas):
     return _wrap_scaled(canvas, window.ui_scale, True) if window.ui_scale != 1 else canvas
 
 
+# Native Sway: opening a normal toplevel steals keyboard focus from a
+# fullscreen X11/GLFW game, which makes the game auto-iconify and hands focus
+# to its launcher.  Run the in-game GTK UI as an XWayland override-redirect
+# surface instead: Sway keeps the game as the active view while the unmanaged
+# surface still receives pointer and keyboard input, so nothing minimizes.
+def _sway_x11_enabled():
+    return os.environ.get("T2K_EDITOR_SWAY_X11") == "1"
+
+
+def _sway_x11_output_size():
+    try:
+        display = Gdk.Display.get_default()
+        monitors = display.get_monitors() if display is not None else None
+        if monitors is None:
+            return 0, 0
+        best_w = best_h = best_area = 0
+        for i in range(monitors.get_n_items()):
+            monitor = monitors.get_item(i)
+            if monitor is None:
+                continue
+            geom = monitor.get_geometry()
+            area = int(geom.width) * int(geom.height)
+            if area > best_area:
+                best_w, best_h, best_area = int(geom.width), int(geom.height), area
+        return best_w, best_h
+    except Exception:
+        return 0, 0
+
+
+def prepare_sway_x11_window(window):
+    """Make an in-game GTK window an unmanaged X11 surface on native Sway."""
+    if not _sway_x11_enabled():
+        return False
+    try:
+        import ctypes
+        from gi.repository import GdkX11  # noqa: F401
+    except Exception:
+        return False
+    class XWMHints(ctypes.Structure):
+        _fields_ = [
+            ("flags", ctypes.c_long),
+            ("input", ctypes.c_int),
+            ("initial_state", ctypes.c_int),
+            ("icon_pixmap", ctypes.c_ulong),
+            ("icon_window", ctypes.c_ulong),
+            ("icon_x", ctypes.c_int),
+            ("icon_y", ctypes.c_int),
+            ("icon_mask", ctypes.c_ulong),
+            ("window_group", ctypes.c_ulong),
+        ]
+    class XSetWindowAttributes(ctypes.Structure):
+        _fields_ = [
+            ("background_pixmap", ctypes.c_ulong),
+            ("background_pixel", ctypes.c_ulong),
+            ("border_pixmap", ctypes.c_ulong),
+            ("border_pixel", ctypes.c_ulong),
+            ("bit_gravity", ctypes.c_int),
+            ("win_gravity", ctypes.c_int),
+            ("backing_store", ctypes.c_int),
+            ("backing_planes", ctypes.c_ulong),
+            ("backing_pixel", ctypes.c_ulong),
+            ("save_under", ctypes.c_int),
+            ("event_mask", ctypes.c_long),
+            ("do_not_propagate_mask", ctypes.c_long),
+            ("override_redirect", ctypes.c_int),
+            ("colormap", ctypes.c_ulong),
+            ("cursor", ctypes.c_ulong),
+        ]
+    try:
+        lib = ctypes.CDLL("libX11.so.6")
+    except Exception:
+        return False
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = ctypes.c_void_p
+    lib.XChangeWindowAttributes.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+    lib.XSetWMHints.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+    lib.XMoveResizeWindow.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_uint]
+    lib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    lib.XFlush.argtypes = [ctypes.c_void_p]
+    dpy = lib.XOpenDisplay(None)
+    if not dpy:
+        return False
+    width, height = _sway_x11_output_size()
+    window.set_decorated(False)
+    if width > 0 and height > 0:
+        window.set_default_size(width, height)
+    state = {"w": width, "h": height}
+
+    def apply(*_args):
+        surface = window.get_surface()
+        if surface is None or not hasattr(surface, "get_xid"):
+            return False
+        try:
+            xid = int(surface.get_xid())
+        except Exception:
+            return False
+        attrs = XSetWindowAttributes()
+        attrs.override_redirect = 1
+        # CWOverrideRedirect = 1 << 9
+        lib.XChangeWindowAttributes(dpy, xid, 512, ctypes.byref(attrs))
+        hints = XWMHints()
+        hints.flags = 1  # InputHint
+        hints.input = 1
+        lib.XSetWMHints(dpy, xid, ctypes.byref(hints))
+        if state["w"] > 0 and state["h"] > 0:
+            lib.XMoveResizeWindow(dpy, xid, 0, 0, state["w"], state["h"])
+        lib.XRaiseWindow(dpy, xid)
+        lib.XFlush(dpy)
+        return False
+
+    def on_realize(*_args):
+        apply()
+        GLib.idle_add(apply)
+        return False
+
+    def on_map(*_args):
+        apply()
+        GLib.timeout_add(40, apply)
+
+    window.connect("realize", on_realize)
+    window.connect("map", on_map)
+    return True
+
+
 class QuickMenu(Gtk.ApplicationWindow):
     def __init__(self, app, fd, path, layout, edit, check_layout, title, copy_layout=None):
         super().__init__(application=app)
@@ -173,10 +300,12 @@ class QuickMenu(Gtk.ApplicationWindow):
         self.connect("realize", self._watch_focus)
         self.connect("map", self._check_focus)
         self.connect("unmap", self._cancel_focus_check)
+        self._sway_x11_override = prepare_sway_x11_window(self)
         self._sway_overlay = bool(
-            os.environ.get("SWAYSOCK") and not os.environ.get("T2K_EDITOR_NESTED")
+            not self._sway_x11_override and os.environ.get("SWAYSOCK") and
+            not os.environ.get("T2K_EDITOR_NESTED")
         )
-        if not self._sway_overlay:
+        if not self._sway_overlay and not self._sway_x11_override:
             self.fullscreen()
         self.present()
         if self._sway_overlay:
@@ -185,7 +314,7 @@ class QuickMenu(Gtk.ApplicationWindow):
             GLib.idle_add(self._ensure_sway_overlay)
             for delay in (80, 220, 500):
                 GLib.timeout_add(delay, self._ensure_sway_overlay)
-        else:
+        elif not self._sway_x11_override:
             self.fullscreen()
 
     def _ensure_sway_overlay(self):

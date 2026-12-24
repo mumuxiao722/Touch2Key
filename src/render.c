@@ -841,16 +841,20 @@ static bool snap_requires_full(const struct t2k_snap *a,
 {
     if (!a || a->w != b->w || a->h != b->h || b->w != w || b->h != h ||
         a->orient_idx != b->orient_idx || a->n_layers != b->n_layers ||
-        a->n_controls != b->n_controls ||
         a->controls_hidden != b->controls_hidden)
         return true;
     for (int li = 0; li < b->n_layers; li++)
         if (a->layer_visible[li] != b->layer_visible[li]) return true;
-    for (int i = 0; i < b->n_controls; i++)
-        if (a->ctls[i].cfg != b->ctls[i].cfg ||
-            a->ctls[i].layer_idx != b->ctls[i].layer_idx)
-            return true;
     return false;
+}
+
+static const struct t2k_snap_ctl *find_snap_ctl(const struct t2k_snap *snap,
+                                                const struct t2k_control *cfg)
+{
+    if (!snap || !cfg) return NULL;
+    for (int i = 0; i < snap->n_controls; i++)
+        if (snap->ctls[i].cfg == cfg) return &snap->ctls[i];
+    return NULL;
 }
 
 static void draw_menu(struct fb *fb, const struct t2k_snap_ctl *m)
@@ -914,12 +918,18 @@ bool t2k_render_frame_delta(const struct t2k_snap *prev,
     }
     struct render_rect dirty = {0};
     for (int i = 0; i < cur->n_controls; i++) {
-        const struct t2k_snap_ctl *a = &prev->ctls[i];
         const struct t2k_snap_ctl *b = &cur->ctls[i];
-        if (ctl_same_visual(a, b)) continue;
+        const struct t2k_snap_ctl *a = find_snap_ctl(prev, b->cfg);
+        if (a && ctl_same_visual(a, b)) continue;
         struct render_rect ra, rb;
-        if (control_bounds(a, w, h, &ra)) rect_union(&dirty, &ra);
+        if (a && control_bounds(a, w, h, &ra)) rect_union(&dirty, &ra);
         if (control_bounds(b, w, h, &rb)) rect_union(&dirty, &rb);
+    }
+    for (int i = 0; i < prev->n_controls; i++) {
+        const struct t2k_snap_ctl *a = &prev->ctls[i];
+        if (find_snap_ctl(cur, a->cfg)) continue;
+        struct render_rect ra;
+        if (control_bounds(a, w, h, &ra)) rect_union(&dirty, &ra);
     }
     {
         struct render_rect ra, rb;

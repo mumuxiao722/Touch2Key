@@ -894,7 +894,7 @@ static void handle_touch_down(struct t2k_overlay *ov, int32_t id,
         ov->touch_handoff_pending = true;
     ov->last_touch_ms = t2k_mono_ms();
     if (ov->active_touch_count == 0) {
-        if (ov->direct_touch)
+        if (!ov->editing && ov->direct_touch)
             ov->touch_camera = xwayland_cursor_hidden_by_app(ov);
         else
             ov->touch_camera = false;
@@ -902,8 +902,10 @@ static void handle_touch_down(struct t2k_overlay *ov, int32_t id,
     ov->active_touch_count++;
     /* Mode 2 touchscreen/direct-touch hides the cursor during the gesture.
      * Mode 3 touchscreen_blocked is deliberately fully inert: screen touches
-     * must not move, click, or hide the physical-mouse cursor. */
-    if (ov->cfg && ov->cfg->pointer.hide_on_touch &&
+     * must not move, click, or hide the physical-mouse cursor.  While the
+     * Touch2Key UI is open the pointer belongs to the GTK client and must
+     * stay visible. */
+    if (!ov->editing && ov->cfg && ov->cfg->pointer.hide_on_touch &&
         (ov->cfg->touch_mode == T2K_TOUCHSCREEN || ov->direct_touch)) {
         ov->soft_cursor_touch_hidden = true;
         hide_soft_cursor(ov);
@@ -921,7 +923,8 @@ static void handle_touch_move(struct t2k_overlay *ov, int32_t id,
         ov->touch_handoff_pending = true;
     ov->last_touch_ms = t2k_mono_ms();
     /* Mode 3 touchscreen_blocked keeps the physical-mouse cursor visible. */
-    if (ov->cfg && (ov->cfg->touch_mode == T2K_TOUCHSCREEN || ov->direct_touch)) {
+    if (!ov->editing && ov->cfg &&
+        (ov->cfg->touch_mode == T2K_TOUCHSCREEN || ov->direct_touch)) {
         if (ov->cfg->pointer.hide_on_touch) {
             ov->soft_cursor_touch_hidden = true;
             hide_soft_cursor(ov);
@@ -2629,9 +2632,12 @@ bool t2k_overlay_touch_in_camera(const struct t2k_overlay *ov)
 
 bool t2k_overlay_camera_locked(const struct t2k_overlay *ov)
 {
-    if (!ov || !ov->compositor_cursor || ov->nested_input) return false;
+    if (!ov) return false;
     if (ov->active_touch_count > 0 && ov->touch_camera) return true;
-    return xwayland_app_camera_cached(ov);
+    if (ov->compositor_cursor) return xwayland_app_camera_cached(ov);
+    if (ov->nested_input)
+        return ov->x_cursor_hidden && ov->xwayland_input_focus;
+    return false;
 }
 
 struct t2k_xcursor_image {
@@ -2728,6 +2734,20 @@ static bool xwayland_has_input_focus(void)
     return focus > 1;
 }
 
+static bool xcursor_image_is_hidden(const struct t2k_xcursor_image *im)
+{
+    if (!im) return false;
+    if (im->width <= 1 || im->height <= 1) return true;
+    if (!im->pixels) return false;
+    size_t n = (size_t)im->width * (size_t)im->height;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t p = (uint32_t)im->pixels[i];
+        if (((p >> 24) & 0xffu) != 0)
+            return false;
+    }
+    return true;
+}
+
 static bool query_xwayland_cursor_hidden(int *x, int *y)
 {
     if (!init_xfixes() || !g_x11_display || !g_xfixes_get_image)
@@ -2736,7 +2756,7 @@ static bool query_xwayland_cursor_hidden(int *x, int *y)
     if (!im) return false;
     if (x) *x = im->x;
     if (y) *y = im->y;
-    bool hidden = im->width <= 1 || im->height <= 1;
+    bool hidden = xcursor_image_is_hidden(im);
     g_x11_free(im);
     return hidden;
 }
@@ -2975,11 +2995,44 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
      * Leave the original XWayland cursor hidden in every software-cursor mode,
      * otherwise both cursors are visible at the same location. */
     hide_xwayland_cursor();
+    uint64_t now = t2k_mono_ms();
+    if (ov->editing) {
+        /* The in-game GTK UI owns input now.  The XWayland game may still
+         * have a blank pointer-lock cursor (Minecraft uses a 16x16 transparent
+         * cursor), but that must not hide the pointer from the editor.  Keep
+         * the last visible game cursor image, reset any camera pointer warp
+         * baseline and keep the overlay software cursor visible. */
+        ov->xwayland_input_focus = xwayland_has_input_focus();
+        xwayland_query_pointer_pos(NULL, NULL);
+        if (g_xptr_valid) {
+            ov->xptr_seen_x = g_xptr_x;
+            ov->xptr_seen_y = g_xptr_y;
+            ov->xptr_seen_valid = true;
+        }
+        ov->xptr_sync_pending = false;
+        ov->x_cursor_hidden = false;
+        ov->soft_cursor_auto_hidden = false;
+        ov->soft_cursor_touch_hidden = false;
+        ov->soft_cursor_hidden = false;
+        ov->cursor_last_motion_ms = now;
+        if (!ov->soft_pos_valid) {
+            ov->soft_x = ov->width > 0 ? ov->width / 2.0 : 0.0;
+            ov->soft_y = ov->height > 0 ? ov->height / 2.0 : 0.0;
+            ov->soft_pos_valid = true;
+        }
+        if (!ov->editing_cursor_synced && ov->nested_input && ov->vpointer)
+            t2k_overlay_vpointer_motion_absolute(ov, ov->soft_x, ov->soft_y);
+        ov->editing_cursor_synced = true;
+        update_soft_cursor_ex(ov, ov->soft_x, ov->soft_y, false);
+        return;
+    }
+    ov->editing_cursor_synced = false;
     xwayland_query_pointer_pos(NULL, NULL);
     struct t2k_xcursor_image *im = g_xfixes_get_image(g_x11_display);
     if (!im) return;
-    bool hidden_cursor = im->width <= 1 || im->height <= 1;
-    uint64_t now = t2k_mono_ms();
+    bool hidden_cursor = xcursor_image_is_hidden(im);
+    ov->xwayland_input_focus = xwayland_has_input_focus();
+    bool was_hidden = ov->x_cursor_hidden;
     bool xptr_changed = false;
     if (g_xptr_valid) {
         if (ov->xptr_seen_valid &&
@@ -2988,15 +3041,15 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
         ov->xptr_seen_x = g_xptr_x;
         ov->xptr_seen_y = g_xptr_y;
         ov->xptr_seen_valid = true;
-        if (xptr_changed && ov->nested_input)
+        if (xptr_changed && !hidden_cursor && !was_hidden && ov->nested_input)
             ov->xptr_sync_pending = true;
     }
-    bool x_just_visible = false;
     if (hidden_cursor) {
-        /* Trust a 1x1 hidden X cursor only while XWayland has pointer focus.
+        /* Trust a hidden X cursor only while XWayland has pointer focus.
          * While our overlay surface has focus, XFixes can report a hidden or
          * stale cursor even though the game GUI should show the normal cursor;
          * keep the last game cursor image and let mouse handoff show it. */
+        ov->xptr_sync_pending = false;
         if (!ov->pointer_on_overlay && !ov->x_cursor_hidden) {
             ov->x_cursor_hidden = true;
             hide_soft_cursor(ov);
@@ -3005,7 +3058,6 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
         return;
     } else if (ov->x_cursor_hidden) {
         ov->x_cursor_hidden = false;
-        x_just_visible = true;
         /* Leaving camera / pointer-lock mode restores the X cursor. Make the
          * overlay software cursor visible immediately at the synchronized
          * pointer position; do not wait for another pointer movement. */
@@ -3016,8 +3068,15 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
          * camera session longer than the idle timeout would hide the cursor
          * again on the very next poll. */
         ov->cursor_last_motion_ms = t2k_mono_ms();
-        if (ov->soft_pos_valid)
+        if (ov->soft_pos_valid) {
+            /* The focused game may have warped its X cursor to the window
+             * centre during pointer lock.  Return the real compositor pointer
+             * to the preserved logical cursor position instead of showing the
+             * software cursor at one place and hit-testing at another. */
+            if (ov->nested_input && ov->vpointer)
+                t2k_overlay_vpointer_motion_absolute(ov, ov->soft_x, ov->soft_y);
             update_soft_cursor_ex(ov, ov->soft_x, ov->soft_y, false);
+        }
     }
     /* While pointer focus is on the overlay, XWayland can report the root
      * default cursor instead of the game's themed cursor. Keep the last game
@@ -3034,11 +3093,11 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
     bool idle_from_overlay = ov->last_overlay_ptr_ms == 0 ||
         now > ov->last_overlay_ptr_ms + 50;
     if (ov->nested_input && g_xptr_valid &&
-        (ov->xptr_sync_pending || x_just_visible) &&
+        ov->xptr_sync_pending &&
         !ov->pointer_on_overlay && !ov->direct_touch_active &&
         !ov->compositor_cursor && !ov->x_cursor_hidden &&
         !touch_recent(ov) &&
-        (x_just_visible || ov->last_cursor_update_ms == 0 ||
+        (ov->last_cursor_update_ms == 0 ||
          now > ov->last_cursor_update_ms + 40)) {
         /* A client-side XWarpPointer (games recentering a locked mouse while
          * capturing the camera) can move XWayland's pointer without producing
@@ -3182,6 +3241,19 @@ void t2k_overlay_poll_soft_cursor(struct t2k_overlay *ov)
         if (!ov->configured || ov->closed || ov->failed) return;
         if (ov->last_soft_poll_ms && now < ov->last_soft_poll_ms + 50) return;
         ov->last_soft_poll_ms = now;
+        if (ov->editing) {
+            /* Native Sway in-game UI runs as an unmanaged XWayland window.
+             * Hand the compositor cursor back to it and ignore the locked
+             * game's hidden cursor while the UI is mapped. */
+            ov->app_camera = false;
+            ov->xwayland_cursor_hidden = false;
+            ov->compositor_cursor_auto_hidden = false;
+            ov->compositor_capture_hidden = false;
+            ov->soft_cursor_hidden = false;
+            ov->soft_cursor_touch_hidden = false;
+            show_xwayland_cursor();
+            return;
+        }
         poll_xwayland_cursor_visibility(ov);
         if (!ov->compositor_cursor_auto_hidden &&
             !ov->xwayland_cursor_hidden &&
@@ -4232,7 +4304,7 @@ bool t2k_overlay_app_camera(const struct t2k_overlay *ov)
      * for idle/touch. Never use our own hide flags as a camera signal. */
     if (!ov) return false;
     if (ov->compositor_cursor) return ov->app_camera;
-    return ov->x_cursor_hidden && xwayland_has_input_focus();
+    return ov->x_cursor_hidden && ov->xwayland_input_focus;
 }
 
 const struct t2k_gesture *t2k_overlay_gesture(const struct t2k_overlay *ov, bool camera)
@@ -4273,6 +4345,18 @@ bool t2k_overlay_reactivate_editor(struct t2k_overlay *ov)
         return true;
     }
     return false;
+}
+
+bool t2k_overlay_restore_menu_target(struct t2k_overlay *ov)
+{
+    if (!ov || !ov->menu_target || !ov->n_seat_ctx) return false;
+    const struct ovl_seat_ctx *ctx = ov->seat_ctx[0];
+    if (!ctx || !ctx->seat || !ov->menu_target->handle) return false;
+    struct t2k_ft_toplevel *t = ov->menu_target;
+    if (t->activated && !t->minimized) return false;
+    zwlr_foreign_toplevel_handle_v1_activate(t->handle, ctx->seat);
+    wl_display_flush(ov->display);
+    return true;
 }
 
 bool t2k_overlay_menu_target_focused(const struct t2k_overlay *ov)
@@ -4371,6 +4455,15 @@ void t2k_overlay_to_sway_point(const struct t2k_overlay *ov, double x, double y,
 {
     *gx = native_to_surface_x(ov, x) + (ov->output_layout_valid ? ov->output_origin_x : 0);
     *gy = native_to_surface_y(ov, y) + (ov->output_layout_valid ? ov->output_origin_y : 0);
+}
+
+void t2k_overlay_set_xwayland_focus_guard(struct t2k_overlay *ov, bool guard)
+{
+    if (!ov || !ov->cursor_shm || !ov->cursor_shm_size) return;
+    struct t2k_nested_cursor_shm *shm =
+        (struct t2k_nested_cursor_shm *)ov->cursor_shm;
+    __atomic_store_n(&shm->guard_xwayland_focus, guard ? 1u : 0u,
+                     __ATOMIC_RELEASE);
 }
 
 int t2k_overlay_enable_nested_input(struct t2k_overlay *ov, const char *shm_path)
@@ -4718,9 +4811,7 @@ void t2k_overlay_track_cursor_relative(struct t2k_overlay *ov, double dx, double
     if (y < 0) y = 0;
     if (ov->width > 0 && x > ov->width - 1) x = ov->width - 1;
     if (ov->height > 0 && y > ov->height - 1) y = ov->height - 1;
-    ov->soft_x = x;
-    ov->soft_y = y;
-    nested_cursor_publish(ov, x, y);
+    update_soft_cursor_ex(ov, x, y, true);
 }
 
 void t2k_overlay_vpointer_motion_absolute(struct t2k_overlay *ov, double x, double y)

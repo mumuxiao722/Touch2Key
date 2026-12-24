@@ -156,6 +156,8 @@ struct t2k_overlay {
     double touch_anchor_host_x, touch_anchor_host_y;
     double touch_anchor_x, touch_anchor_y;
     bool x_cursor_hidden;
+    bool xwayland_input_focus;
+    bool editing_cursor_synced;
     /* Native Sway compositor-cursor mode: track XWayland cursor visibility
      * so the first movement after a camera grab starts at the GUI cursor,
      * even if the user waits before moving. */
@@ -310,6 +312,8 @@ bool t2k_overlay_editor_focused(const struct t2k_overlay *ov);
 bool t2k_overlay_reactivate_editor(struct t2k_overlay *ov);
 bool t2k_overlay_mark_menu_target(struct t2k_overlay *ov);
 bool t2k_overlay_menu_target_focused(const struct t2k_overlay *ov);
+bool t2k_overlay_restore_menu_target(struct t2k_overlay *ov);
+void t2k_overlay_set_xwayland_focus_guard(struct t2k_overlay *ov, bool guard);
 void t2k_overlay_reset_touch_state(struct t2k_overlay *ov);
 void t2k_overlay_set_pointer_hole(struct t2k_overlay *ov, bool active, double x, double y);
 void t2k_overlay_set_pointer_hole_pair(struct t2k_overlay *ov, bool active,
@@ -341,6 +345,8 @@ bool t2k_overlay_prepare_xwayland_relative_motion(struct t2k_overlay *ov,
                                                   double *base_y);
 void t2k_overlay_note_cursor_motion(struct t2k_overlay *ov);
 void t2k_overlay_track_cursor(struct t2k_overlay *ov, double x, double y);
+/* Move the software cursor by a relative delta (and publish nested cursor
+ * state) without injecting an absolute virtual-pointer warp. */
 void t2k_overlay_track_cursor_relative(struct t2k_overlay *ov, double dx, double dy);
 void t2k_overlay_set_compositor_cursor(struct t2k_overlay *ov, bool use);
 /* Supplying the Sway logical output layout lets absolute virtual-pointer

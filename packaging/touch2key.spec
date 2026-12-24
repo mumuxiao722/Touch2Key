@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           touch2key
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Touchscreen input overlay for Wayland
 URL:            https://github.com/mumuxiao722/Touch2Key
@@ -68,6 +68,19 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 %license %{_licensedir}/%{name}/LICENSE.usbip-server
 
 %changelog
+* Fri Dec 25 2026 touch2key maintainers <noreply@example.invalid> - 0.1.2-1
+- Detect fully transparent XWayland cursors as pointer-lock camera mode
+  (fixes Minecraft camera controls)
+- Preserve XWayland focus while the in-game GTK UI is open so fullscreen
+  GLFW/X11 games do not auto-minimize and hand focus to their launcher
+- Restore the previous game window when the UI closes
+- Keep nested touchpad camera movement relative-only so pointer-locked
+  games do not shake/tear or snap the cursor back to the screen centre
+- Hand the pointer to the in-game GTK UI while editing and avoid full-screen
+  overlay damage when camera controls switch
+- Run the native Sway in-game UI as an unmanaged XWayland surface so it
+  cannot deactivate and auto-iconify a fullscreen X11 game
+
 * Thu Dec 24 2026 touch2key maintainers <noreply@example.invalid> - 0.1.1-1
 - Reduce overlay redraw and SHM upload work with cached controls,
   persistent double buffering and partial damage updates

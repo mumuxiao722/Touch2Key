@@ -42,13 +42,13 @@ except ImportError:
 try:
     from canvas import EditorCanvas, TYPE_LABELS
     from quick_menu import (QuickMenu, MODES, set_game_content, native_canvas, layout_name,
-                             layout_folder, template_folders)
+                             layout_folder, template_folders, prepare_sway_x11_window)
     from panels import (binding_panel, settings_panel, sync_button_label, occupied_inputs,
                          ensure_controller, sync_controllers)
 except ImportError:
     from .canvas import EditorCanvas, TYPE_LABELS
     from .quick_menu import (QuickMenu, MODES, set_game_content, native_canvas, layout_name,
-                             layout_folder, template_folders)
+                             layout_folder, template_folders, prepare_sway_x11_window)
     from .panels import (binding_panel, settings_panel, sync_button_label, occupied_inputs,
                          ensure_controller, sync_controllers)
 
@@ -76,7 +76,15 @@ window.editor-window.in-game {
 }
 .editor-root { background-color: transparent; }
 window.quick-menu { background-color: rgba(0, 4, 10, 0.28); }
-.quick-menu button.menu-shade { background: transparent; border: none; box-shadow: none; padding: 0; }
+.quick-menu button.menu-shade,
+.quick-menu button.menu-shade:hover,
+.quick-menu button.menu-shade:active,
+.quick-menu button.menu-shade:checked {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}
 .quick-menu .menu-panel {
     background-color: rgba(12, 21, 34, 0.97);
     border-left: 1px solid rgba(160, 204, 255, 0.22);
@@ -703,11 +711,14 @@ class EditorWindow(Gtk.ApplicationWindow):
         self._build_control_inspector()
         self._show_inspector_tab("settings" if start_settings else "control")
 
-        self._sway_overlay = bool(
-            self.in_game and os.environ.get("SWAYSOCK") and
-            not os.environ.get("T2K_EDITOR_NESTED")
+        self._sway_x11_override = (
+            prepare_sway_x11_window(self) if self.in_game else False
         )
-        if self.in_game and not self._sway_overlay:
+        self._sway_overlay = bool(
+            not self._sway_x11_override and self.in_game and
+            os.environ.get("SWAYSOCK") and not os.environ.get("T2K_EDITOR_NESTED")
+        )
+        if self.in_game and not self._sway_overlay and not self._sway_x11_override:
             self.fullscreen()
         self.present()
         if self.in_game:
@@ -718,7 +729,7 @@ class EditorWindow(Gtk.ApplicationWindow):
                 GLib.idle_add(self._ensure_sway_overlay)
                 for delay in (80, 220, 500):
                     GLib.timeout_add(delay, self._ensure_sway_overlay)
-            else:
+            elif not self._sway_x11_override:
                 self.fullscreen()
                 GLib.idle_add(self._ensure_fullscreen)
         GLib.idle_add(self._focus_canvas)

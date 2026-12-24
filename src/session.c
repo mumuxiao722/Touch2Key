@@ -717,7 +717,8 @@ static void ov_touch_down(void *ud, int id, double x, double y)
         /* Isolated and nested touchscreens do not reach GTK directly. Use
          * one pointer only while the editor owns the active output. */
         if (!rt->editor_pid || rt->editor_pressed) return;
-        if (!t2k_overlay_editor_focused(&rt->overlay)) {
+        if (!rt->native_layer_shell &&
+            !t2k_overlay_editor_focused(&rt->overlay)) {
             if (rt->nested_touch_fd >= 0)
                 t2k_overlay_reactivate_editor(&rt->overlay);
             return;
@@ -790,7 +791,8 @@ static void ov_touch_move(void *ud, int id, double x, double y)
     struct inner_runtime *rt = ud;
     if (rt->editor_pid || rt->editor_request) {
         if (rt->editor_pressed && rt->editor_touch == id &&
-            t2k_overlay_editor_focused(&rt->overlay))
+            (rt->native_layer_shell ||
+             t2k_overlay_editor_focused(&rt->overlay)))
             t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
         return;
     }
@@ -1329,10 +1331,11 @@ static void flush_pending_buttons(struct inner_runtime *rt)
          * fingers have lifted. */
         if (has_right) return;
     }
-    if (!rt->native_layer_shell) {
+    if (!rt->native_layer_shell && !t2k_overlay_camera_locked(&rt->overlay)) {
         /* Re-anchor the pass-through hole at the virtual cursor before
          * delivering mouse buttons; never defer a button release waiting for
-         * focus changes, which could otherwise leave a click stuck down. */
+         * focus changes, which could otherwise leave a click stuck down.
+         * Pointer-locked games treat an absolute warp as a camera jump. */
         t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
         t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
     }
@@ -1398,12 +1401,20 @@ static void flush_touch_relative(struct inner_runtime *rt, double *rel_dx,
             }
         }
     }
+    bool camera_locked = t2k_overlay_camera_locked(&rt->overlay);
     if (*rel_dx != 0.0 || *rel_dy != 0.0) {
         t2k_overlay_vpointer_motion_relative(&rt->overlay, *rel_dx, *rel_dy);
-    }
-    if (!rt->native_layer_shell) {
-        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+        if (!rt->native_layer_shell && !camera_locked) {
+            /* Nested labwc: keep the software cursor and logical position in
+             * step with the relative pointer stream without injecting an
+             * absolute warp.  An absolute warp after every relative event is
+             * seen by pointer-locked games as a second camera delta and makes
+             * the view shake/tear; while locked, keep the logical cursor
+             * frozen so leaving the camera returns it to the same place. */
+            t2k_overlay_track_cursor_relative(&rt->overlay, *rel_dx, *rel_dy);
+            t2k_overlay_set_pointer_hole(&rt->overlay, true,
+                                         rt->vcur_x, rt->vcur_y);
+        }
     }
     if (*rel_dx != 0.0 || *rel_dy != 0.0)
         t2k_overlay_note_cursor_motion(&rt->overlay);
@@ -1546,6 +1557,7 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
     rt->confirm_delete[0] = 0;
     rt->editor_pid = pid;
     rt->overlay.editing = true;
+    t2k_overlay_set_xwayland_focus_guard(&rt->overlay, true);
     t2k_overlay_redraw(&rt->overlay);
     T2K_INFO("editor opened pid=%d settings=%d", (int)pid, settings);
 }
@@ -1594,6 +1606,8 @@ static bool edit_finish(struct inner_runtime *rt)
     if (result == 0 || (result < 0 && errno == EINTR)) return false;
     rt->editor_pid = 0;
     rt->overlay.editing = false;
+    t2k_overlay_set_xwayland_focus_guard(&rt->overlay, false);
+    t2k_overlay_restore_menu_target(&rt->overlay);
     rt->overlay.pending_redraw = true;
     rt->editor_pressed = false;
     t2k_overlay_release_buttons(&rt->overlay);
@@ -2808,11 +2822,15 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                             rt->vcur_y = rt->overlay.height / 2.0;
                             rt->vcur_init = true;
                         }
+                        bool camera_locked =
+                            t2k_overlay_camera_locked(&rt->overlay);
                         if (me->code == REL_X) {
-                            if (!rt->native_layer_shell) rt->vcur_x += me->value;
+                            if (!rt->native_layer_shell && !camera_locked)
+                                rt->vcur_x += me->value;
                             rel_dx += me->value;
                         } else {
-                            if (!rt->native_layer_shell) rt->vcur_y += me->value;
+                            if (!rt->native_layer_shell && !camera_locked)
+                                rt->vcur_y += me->value;
                             rel_dy += me->value;
                         }
                         if (rt->vcur_x < 0) rt->vcur_x = 0;
@@ -2830,7 +2848,8 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                             rt->vcur_init = true;
                         }
                         flush_touch_relative(rt, &rel_dx, &rel_dy, &vcur_dirty);
-                        if (!rt->native_layer_shell) {
+                        if (!rt->native_layer_shell &&
+                            !t2k_overlay_camera_locked(&rt->overlay)) {
                             t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
                             t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
                         }
@@ -2852,7 +2871,8 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
                          * layer-shell keeps the hole on the real cursor (or
                          * locked position), so never synthesize an absolute
                          * delta there. */
-                        if (!rt->native_layer_shell) {
+                        if (!rt->native_layer_shell &&
+                            !t2k_overlay_camera_locked(&rt->overlay)) {
                             t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
                             t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
                         }

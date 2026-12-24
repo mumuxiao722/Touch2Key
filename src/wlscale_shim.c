@@ -68,6 +68,43 @@ static double g_host_ptr_x, g_host_ptr_y;
  * same scaled delta advances the shared logical cursor used by the overlay. */
 static bool g_host_rel_wrapped;
 
+/* Fullscreen X11/GLFW games (such as Minecraft) auto-iconify themselves when
+ * they receive an X11 FocusOut. Opening Touch2Key's in-game Wayland editor
+ * normally deactivates the game's XWayland surface, which makes the game
+ * disappear and hands focus to the launcher behind it. While the overlay UI
+ * owns keyboard focus, suppress only the XWayland deactivation call; the
+ * Wayland editor still gets normal keyboard/pointer focus and the game keeps
+ * its fullscreen surface and X11 focus state. */
+static void init_real(void);
+typedef void (*wlr_xwayland_activate_fn)(void *xsurface, bool activated);
+static wlr_xwayland_activate_fn g_real_xwayland_activate;
+static bool g_xwayland_activate_resolved;
+static bool g_focus_loss_suppressed;
+
+void wlr_xwayland_surface_activate(void *xsurface, bool activated)
+{
+    init_real();
+    if (!g_xwayland_activate_resolved) {
+        g_xwayland_activate_resolved = true;
+        g_real_xwayland_activate = (wlr_xwayland_activate_fn)
+            dlsym(RTLD_NEXT, "wlr_xwayland_surface_activate");
+    }
+    bool guard = !activated && g_is_labwc && g_cursor_shm &&
+        __atomic_load_n(&g_cursor_shm->guard_xwayland_focus,
+                        __ATOMIC_ACQUIRE);
+    if (guard) {
+        if (!g_focus_loss_suppressed) {
+            g_focus_loss_suppressed = true;
+            fprintf(stderr,
+                    "[touch2key-wlscale] preserving XWayland focus while Touch2Key UI is open\n");
+        }
+        return;
+    }
+    g_focus_loss_suppressed = false;
+    if (g_real_xwayland_activate)
+        g_real_xwayland_activate(xsurface, activated);
+}
+
 static struct wl_proxy *g_viewporter;
 static struct wl_proxy *g_viewport;
 static struct wl_surface *g_output_surface;

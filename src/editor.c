@@ -106,8 +106,24 @@ int t2k_editor_exec(const char *layout, const char *output, bool in_game, bool s
     setenv("T2K_EDITOR_SETTINGS", settings ? "1" : "0", 1);
     setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
     if (in_game) {
-        setenv("GDK_BACKEND", "wayland", 1);
+        const char *swaysock = getenv("SWAYSOCK");
+        const char *nested = getenv("T2K_EDITOR_NESTED");
+        const char *xdisplay = getenv("DISPLAY");
+        bool sway_native_ui = swaysock && *swaysock &&
+            !(nested && *nested) && xdisplay && *xdisplay;
+        if (sway_native_ui) {
+            /* Native Sway in-game UI runs on XWayland as an override-redirect
+             * surface so opening it does not deactivate a fullscreen X11 game
+             * (which would make GLFW/XWayland games auto-iconify). */
+            setenv("GDK_BACKEND", "x11", 1);
+            setenv("T2K_EDITOR_SWAY_X11", "1", 1);
+        } else {
+            setenv("GDK_BACKEND", "wayland", 1);
+            unsetenv("T2K_EDITOR_SWAY_X11");
+        }
         setenv("GSK_RENDERER", "cairo", 0);
+    } else {
+        unsetenv("T2K_EDITOR_SWAY_X11");
     }
     execlp("python3", "python3", script, "--layout", layout, "--touch2key", exe,
            "--output", output, in_game ? "--in-game" : NULL, (char *)NULL);

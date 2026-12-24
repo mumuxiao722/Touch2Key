@@ -1519,6 +1519,47 @@ static void test_renderer_delta(void)
     env_free(&e);
 }
 
+static void test_renderer_camera_delta(void)
+{
+    static const char *cam_layout =
+        "{\"schema\":\"touch2key.layout\",\"version\":1,"
+        "\"controllers\":[{\"id\":\"kbd0\",\"type\":\"keyboard\",\"backend\":\"uinput\"}],"
+        "\"orientations\":{\"landscape\":{\"layers\":[{\"id\":\"main\",\"uuid\":\"m\","
+        "\"visible_when\":\"always\",\"controls\":["
+        "{\"id\":\"a\",\"uuid\":\"u1\",\"type\":\"button\",\"label\":\"A\","
+        "\"rect\":{\"x\":0.1,\"y\":0.1,\"w\":0.1,\"h\":0.1},"
+        "\"bind\":{\"device\":\"kbd0\",\"semantic\":\"space\"}},"
+        "{\"id\":\"cam\",\"uuid\":\"u2\",\"type\":\"button\",\"label\":\"CAM\","
+        "\"rect\":{\"x\":0.4,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"visible_when\":\"camera\","
+        "\"bind\":{\"device\":\"kbd0\",\"semantic\":\"w\"}},"
+        "{\"id\":\"gui\",\"uuid\":\"u3\",\"type\":\"button\",\"label\":\"GUI\","
+        "\"rect\":{\"x\":0.7,\"y\":0.1,\"w\":0.1,\"h\":0.1},\"visible_when\":\"gui\","
+        "\"bind\":{\"device\":\"kbd0\",\"semantic\":\"s\"}}"
+        "]}]}}}";
+    struct test_env e;
+    env_init(&e, cam_layout, 1000, 500, false);
+    struct t2k_snap prev, cur;
+    t2k_state_snapshot(&e.state, &e.cfg, &prev);
+    uint32_t *px = calloc((size_t)prev.w * prev.h, sizeof(*px));
+    uint32_t *full = calloc((size_t)prev.w * prev.h, sizeof(*full));
+    CHECK(px && full, "camera delta buffers allocated");
+    if (px && full) {
+        t2k_render_frame(&prev, px, prev.w, prev.h);
+        t2k_input_set_camera(&e.in, true);
+        t2k_state_snapshot(&e.state, &e.cfg, &cur);
+        check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                          "camera enter", true);
+        prev = cur;
+        t2k_input_set_camera(&e.in, false);
+        t2k_state_snapshot(&e.state, &e.cfg, &cur);
+        check_delta_frame(&prev, &cur, px, full, cur.w, cur.h,
+                          "camera leave", true);
+    }
+    free(px);
+    free(full);
+    env_free(&e);
+}
+
 static void test_wasd_joystick_render(void)
 {
     const char *json =
@@ -1900,6 +1941,7 @@ int main(void)
     test_focus_release_preserves_touchpad();
     test_renderer();
     test_renderer_delta();
+    test_renderer_camera_delta();
     test_wasd_joystick_render();
     test_default_layout_render_sizes();
     test_backend_selection();
