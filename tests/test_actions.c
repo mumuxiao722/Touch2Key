@@ -796,6 +796,29 @@ static void test_wasd_directions(void)
     CHECK(e.out.key_ref[KEY_S] == 0, "wasd joystick center releases keys");
     touch_up(&e, 0, 9050);
 
+    /* Diagonals hold both direction keys at once: WA, AS, SD, WD. */
+    touch_down(&e, 0, 95, 250, 9060);
+    touch_move(&e, 0, 25, 180, 9062);
+    CHECK(e.out.key_ref[KEY_W] == 1 && e.out.key_ref[KEY_A] == 1 &&
+          e.out.key_ref[KEY_S] == 0 && e.out.key_ref[KEY_D] == 0,
+          "wasd joystick up-left holds W+A");
+    touch_move(&e, 0, 25, 320, 9064);
+    CHECK(e.out.key_ref[KEY_A] == 1 && e.out.key_ref[KEY_S] == 1 &&
+          e.out.key_ref[KEY_W] == 0 && e.out.key_ref[KEY_D] == 0,
+          "wasd joystick down-left holds A+S");
+    touch_move(&e, 0, 165, 320, 9066);
+    CHECK(e.out.key_ref[KEY_S] == 1 && e.out.key_ref[KEY_D] == 1 &&
+          e.out.key_ref[KEY_A] == 0 && e.out.key_ref[KEY_W] == 0,
+          "wasd joystick down-right holds S+D");
+    touch_move(&e, 0, 165, 180, 9068);
+    CHECK(e.out.key_ref[KEY_D] == 1 && e.out.key_ref[KEY_W] == 1 &&
+          e.out.key_ref[KEY_S] == 0 && e.out.key_ref[KEY_A] == 0,
+          "wasd joystick up-right holds W+D");
+    touch_up(&e, 0, 9070);
+    CHECK(e.out.key_ref[KEY_W] == 0 && e.out.key_ref[KEY_A] == 0 &&
+          e.out.key_ref[KEY_S] == 0 && e.out.key_ref[KEY_D] == 0,
+          "wasd joystick diagonal lift releases both keys");
+
     /* dpad + wasd with custom directions up/down/left/right */
     touch_down(&e, 0, 425, 250, 9100);
     touch_move(&e, 0, 425, 150, 9110);

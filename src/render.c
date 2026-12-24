@@ -4,6 +4,8 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct fb {
@@ -492,7 +494,7 @@ static void draw_button(struct fb *fb, const struct t2k_snap_ctl *sc)
     }
 }
 
-static void draw_joystick(struct fb *fb, const struct t2k_snap_ctl *sc)
+static void draw_joystick_base(struct fb *fb, const struct t2k_snap_ctl *sc)
 {
     double cx = sc->rx + sc->rw * 0.5;
     double cy = sc->ry + sc->rh * 0.5;
@@ -502,6 +504,14 @@ static void draw_joystick(struct fb *fb, const struct t2k_snap_ctl *sc)
      * touch-down so an off-centre press alone never steers the game. */
     fill_circle(fb, cx, cy, radius, col_rgba(64, 64, 64, 0.40));
     stroke_circle(fb, cx, cy, radius, 2.5, col_rgba(180, 180, 180, 0.78));
+}
+
+static void draw_joystick_knob(struct fb *fb, const struct t2k_snap_ctl *sc)
+{
+    double cx = sc->rx + sc->rw * 0.5;
+    double cy = sc->ry + sc->rh * 0.5;
+    double radius = (sc->rw < sc->rh ? sc->rw : sc->rh) * 0.5;
+    if (radius <= 1) return;
     double kr = radius * 0.40;
     double travel = (radius - kr) / radius;
     double kx = cx + sc->knob_dx * travel;
@@ -555,6 +565,197 @@ static void draw_touchpad(struct fb *fb, const struct t2k_snap_ctl *sc)
               sc->cfg->label, sc->rw * 0.68, sc->rh * 0.38, col_rgba(255, 255, 255, 1.0));
 }
 
+#define CTL_CACHE_MAX 256
+
+struct ctl_cache {
+    bool valid;
+    bool joystick_base;
+    const struct t2k_control *cfg;
+    int w, h, x0, y0, cw, ch;
+    uint32_t *px;
+    double rx, ry, rw, rh;
+    int type, action_kind, corners;
+    bool has_corners, bold, italic;
+    int text_align, text_rotation;
+    int press, tp, dir_x, dir_y;
+    char label[96];
+};
+
+static struct ctl_cache g_ctl_cache[CTL_CACHE_MAX];
+static unsigned int g_ctl_cache_evict;
+
+static bool cache_is_joystick_base(const struct t2k_snap_ctl *sc)
+{
+    return sc->cfg->type == CTL_JOYSTICK &&
+           sc->cfg->action.kind != ACT_WASD;
+}
+
+static struct ctl_cache *cache_entry(const struct t2k_control *cfg)
+{
+    struct ctl_cache *empty = NULL;
+    for (int i = 0; i < CTL_CACHE_MAX; i++) {
+        struct ctl_cache *e = &g_ctl_cache[i];
+        if (e->valid && e->cfg == cfg) return e;
+        if (!e->valid && !empty) empty = e;
+    }
+    if (!empty) {
+        empty = &g_ctl_cache[g_ctl_cache_evict++ % CTL_CACHE_MAX];
+        free(empty->px);
+        memset(empty, 0, sizeof(*empty));
+    }
+    return empty;
+}
+
+static bool cache_matches(const struct ctl_cache *e,
+                          const struct t2k_snap_ctl *sc,
+                          int w, int h, bool joystick_base)
+{
+    const struct t2k_control *c = sc->cfg;
+    if (!e->valid || e->w != w || e->h != h ||
+        e->joystick_base != joystick_base ||
+        e->rx != sc->rx || e->ry != sc->ry ||
+        e->rw != sc->rw || e->rh != sc->rh)
+        return false;
+    if (joystick_base) return true;
+    int press = sc->press_count > 0 ? 1 : 0;
+    int tp = sc->tp_count > 0 ? 1 : 0;
+    if (e->type != (int)c->type ||
+        e->action_kind != (int)c->action.kind ||
+        e->corners != c->corners ||
+        e->has_corners != c->has_corners ||
+        e->bold != c->bold || e->italic != c->italic ||
+        e->text_align != c->text_align ||
+        e->text_rotation != c->text_rotation ||
+        e->press != press || e->tp != tp ||
+        e->dir_x != sc->dir_x || e->dir_y != sc->dir_y ||
+        strncmp(e->label, c->label, sizeof(e->label)) != 0)
+        return false;
+    return true;
+}
+
+static void cache_cairo_begin(uint32_t *pixels, int w, int h)
+{
+    g_cr = NULL;
+    g_cr_surface = NULL;
+    if (!tp.ok) return;
+    g_cr_surface = tp.image_surface_create_for_data((unsigned char *)pixels, 0, w, h, w * 4);
+    if (g_cr_surface) {
+        tp.surface_mark_dirty(g_cr_surface);
+        g_cr = tp.create(g_cr_surface);
+    }
+}
+
+static void cache_cairo_end(void)
+{
+    if (g_cr_surface) tp.surface_flush(g_cr_surface);
+    if (g_cr) tp.destroy(g_cr);
+    if (g_cr_surface) tp.surface_destroy(g_cr_surface);
+    g_cr = NULL;
+    g_cr_surface = NULL;
+}
+
+static void draw_cached_control(struct fb *fb, const struct t2k_snap_ctl *sc)
+{
+    switch (sc->cfg->type) {
+    case CTL_BUTTON:
+    case CTL_LAYER_SWITCH:
+        draw_button(fb, sc);
+        break;
+    case CTL_JOYSTICK:
+        if (cache_is_joystick_base(sc))
+            draw_joystick_base(fb, sc);
+        else
+            draw_dpad(fb, sc);
+        break;
+    case CTL_DPAD:
+        draw_dpad(fb, sc);
+        break;
+    case CTL_TOUCHPAD:
+        draw_touchpad(fb, sc);
+        break;
+    }
+}
+
+static void blit_cache(struct fb *fb, const struct ctl_cache *e)
+{
+    for (int y = 0; y < e->ch; y++) {
+        const uint32_t *src = e->px + (size_t)y * (size_t)e->cw;
+        uint32_t *dst = fb->px + (size_t)(e->y0 + y) * (size_t)fb->w + (size_t)e->x0;
+        for (int x = 0; x < e->cw; x++) {
+            uint32_t s = src[x];
+            if (!s) continue;
+            if (!dst[x]) dst[x] = s;
+            else fb_blend(fb, e->x0 + x, e->y0 + y, s, 1.0);
+        }
+    }
+}
+
+static void render_control_cached(struct fb *fb, const struct t2k_snap_ctl *sc)
+{
+    int w = fb->w, h = fb->h;
+    bool joystick_base = cache_is_joystick_base(sc);
+    struct ctl_cache *e = cache_entry(sc->cfg);
+    if (!cache_matches(e, sc, w, h, joystick_base)) {
+        int x0 = (int)floor(sc->rx) - 4;
+        int y0 = (int)floor(sc->ry) - 4;
+        int x1 = (int)ceil(sc->rx + sc->rw) + 4;
+        int y1 = (int)ceil(sc->ry + sc->rh) + 4;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        int cw = x1 - x0, ch = y1 - y0;
+        if (cw <= 0 || ch <= 0) return;
+        if (!e->px || e->cw != cw || e->ch != ch) {
+            free(e->px);
+            e->px = calloc((size_t)cw * (size_t)ch, sizeof(uint32_t));
+            if (!e->px) {
+                memset(e, 0, sizeof(*e));
+                return;
+            }
+        } else {
+            memset(e->px, 0, (size_t)cw * (size_t)ch * sizeof(uint32_t));
+        }
+        struct t2k_snap_ctl local = *sc;
+        local.rx -= x0;
+        local.ry -= y0;
+        struct fb cfb = { .px = e->px, .w = cw, .h = ch };
+        if (!joystick_base) cache_cairo_begin(e->px, cw, ch);
+        else { g_cr = NULL; g_cr_surface = NULL; }
+        draw_cached_control(&cfb, &local);
+        if (!joystick_base) cache_cairo_end();
+        e->valid = true;
+        e->joystick_base = joystick_base;
+        e->cfg = sc->cfg;
+        e->w = w;
+        e->h = h;
+        e->x0 = x0;
+        e->y0 = y0;
+        e->cw = cw;
+        e->ch = ch;
+        e->rx = sc->rx;
+        e->ry = sc->ry;
+        e->rw = sc->rw;
+        e->rh = sc->rh;
+        const struct t2k_control *c = sc->cfg;
+        e->type = (int)c->type;
+        e->action_kind = (int)c->action.kind;
+        e->corners = c->corners;
+        e->has_corners = c->has_corners;
+        e->bold = c->bold;
+        e->italic = c->italic;
+        e->text_align = c->text_align;
+        e->text_rotation = c->text_rotation;
+        e->press = sc->press_count > 0 ? 1 : 0;
+        e->tp = sc->tp_count > 0 ? 1 : 0;
+        e->dir_x = sc->dir_x;
+        e->dir_y = sc->dir_y;
+        snprintf(e->label, sizeof(e->label), "%s", c->label);
+    }
+    blit_cache(fb, e);
+    if (joystick_base) draw_joystick_knob(fb, sc);
+}
+
 void t2k_render_frame(const struct t2k_snap *snap, uint32_t *pixels, int w, int h)
 {
     if (!snap || !pixels || w <= 0 || h <= 0) return;
@@ -568,13 +769,6 @@ void t2k_render_frame_on_clear_buffer(const struct t2k_snap *snap, uint32_t *pix
     text_backend_init();
     g_cr = NULL;
     g_cr_surface = NULL;
-    if (tp.ok) {
-        g_cr_surface = tp.image_surface_create_for_data((unsigned char *)pixels, 0, w, h, w * 4);
-        if (g_cr_surface) {
-            tp.surface_mark_dirty(g_cr_surface);
-            g_cr = tp.create(g_cr_surface);
-        }
-    }
     struct fb fb = { .px = pixels, .w = w, .h = h };
     for (int i = 0; i < snap->n_controls; i++) {
         const struct t2k_snap_ctl *sc = &snap->ctls[i];
@@ -582,24 +776,9 @@ void t2k_render_frame_on_clear_buffer(const struct t2k_snap *snap, uint32_t *pix
         bool fixed_gui = !strcmp(sc->cfg->action_name, "toggle_gui");
         if (!snap->layer_visible[sc->layer_idx] &&
             !(snap->controls_hidden && fixed_gui)) continue;
-        switch (sc->cfg->type) {
-        case CTL_BUTTON:
-        case CTL_LAYER_SWITCH:
-            draw_button(&fb, sc);
-            break;
-        case CTL_JOYSTICK:
-            draw_joystick(&fb, sc);
-            break;
-        case CTL_DPAD:
-            draw_dpad(&fb, sc);
-            break;
-        case CTL_TOUCHPAD:
-            draw_touchpad(&fb, sc);
-            break;
-        }
+        render_control_cached(&fb, sc);
     }
     /* Draw after every layout control, without a font or a translated label. */
-    if (g_cr_surface) tp.surface_flush(g_cr_surface);
     const struct t2k_snap_ctl *m = &snap->menu;
     if (m->cfg && m->rw > 0 && m->rh > 0) {
         double size = fmin(m->rw, m->rh);
@@ -615,8 +794,4 @@ void t2k_render_frame_on_clear_buffer(const struct t2k_snap *snap, uint32_t *pix
             fill_round_rect(&fb, x - size * .20, y + j * size * .125 - bar * .5,
                             size * .40, bar, bar * .5, white, 15);
     }
-    if (g_cr) tp.destroy(g_cr);
-    if (g_cr_surface) tp.surface_destroy(g_cr_surface);
-    g_cr = NULL;
-    g_cr_surface = NULL;
 }

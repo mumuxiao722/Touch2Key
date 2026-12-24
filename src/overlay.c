@@ -2479,12 +2479,12 @@ static void update_soft_cursor_ex(struct t2k_overlay *ov, double x, double y,
     if (!ov->soft_sub || !ov->soft_buffer) {
         if (!create_soft_cursor(ov)) return;
     }
+    /* The cursor image may extend past the output edge: the hotspot (not the
+     * image bounds) is what must reach every screen pixel. Clamping the whole
+     * sprite inside the output left an unreachable strip on the right/bottom
+     * edge, e.g. game window close buttons. */
     int px = (int)lround(x) - ov->soft_hx;
     int py = (int)lround(y) - ov->soft_hy;
-    if (px < 0) px = 0;
-    if (py < 0) py = 0;
-    if (px > ov->width - ov->soft_w) px = ov->width - ov->soft_w;
-    if (py > ov->height - ov->soft_h) py = ov->height - ov->soft_h;
     if (!ov->soft_cursor_mapped) {
         wl_surface_attach((struct wl_surface *)ov->soft_surface,
                           (struct wl_buffer *)ov->soft_buffer, 0, 0);
