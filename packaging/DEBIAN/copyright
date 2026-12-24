@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: touch2key
 Upstream-Contact: mumuxiao722 <zy349931@163.com>
-Source: https://github.com/mumuxiao722/touch2key
+Source: https://github.com/mumuxiao722/Touch2Key
 
 Files: *
 Copyright: 2026 Touch2Key contributors

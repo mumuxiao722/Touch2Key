@@ -4,7 +4,7 @@ Name:           touch2key
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Touchscreen input overlay for Wayland
-URL:            https://github.com/mumuxiao722/touch2key
+URL:            https://github.com/mumuxiao722/Touch2Key
 License:        GPL-3.0-only AND GPL-2.0-or-later AND MIT
 Source0:        %{name}-%{version}.tar.gz
 
