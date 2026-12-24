@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           touch2key
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Touchscreen input overlay for Wayland
 URL:            https://github.com/mumuxiao722/Touch2Key
@@ -68,5 +68,13 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 %license %{_licensedir}/%{name}/LICENSE.usbip-server
 
 %changelog
+* Thu Dec 24 2026 touch2key maintainers <noreply@example.invalid> - 0.1.1-1
+- Reduce overlay redraw and SHM upload work with cached controls,
+  persistent double buffering and partial damage updates
+- Restore analog WASD joystick rendering
+- Allow software cursor hotspot to reach right and bottom screen edges
+- Avoid redundant input-region commits in nested sessions
+- Add WASD diagonal and incremental renderer tests
+
 * Tue Dec 22 2026 touch2key maintainers <noreply@example.invalid> - 0.1.0-1
 - Initial release
