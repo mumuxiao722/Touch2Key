@@ -476,6 +476,7 @@ class QuickMenu(Gtk.ApplicationWindow):
             self.confirm_delete(Path(pending))
         self._focus_timeout = 0
         self._ever_focused = False
+        self._panel_timer = GLib.timeout_add(120, self._update_panel_region)
         self.connect("realize", self._watch_focus)
         self.connect("map", self._check_focus)
         self.connect("unmap", self._cancel_focus_check)
@@ -495,6 +496,35 @@ class QuickMenu(Gtk.ApplicationWindow):
                 GLib.timeout_add(delay, self._ensure_sway_overlay)
         elif not self._sway_x11_override:
             self.fullscreen()
+
+    def _update_panel_region(self):
+        if not self.get_mapped():
+            return True
+        path = os.environ.get("T2K_PANEL_FILE", "")
+        if not path:
+            return True
+        try:
+            result = self.viewport.compute_bounds(self)
+            if isinstance(result, tuple):
+                ok, rect = result
+            else:
+                ok, rect = False, None
+            if not ok or rect is None:
+                return True
+            scale = float(getattr(self, "ui_scale", 1.0) or 1.0)
+            x0 = int(round(rect.get_x() * scale))
+            y0 = int(round(rect.get_y() * scale))
+            x1 = int(round((rect.get_x() + rect.get_width()) * scale))
+            y1 = int(round((rect.get_y() + rect.get_height()) * scale))
+            if x1 <= x0 or y1 <= y0:
+                return True
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as stream:
+                stream.write(f"{x0} {y0} {x1} {y1}\n")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+        return True
 
     def _ensure_sway_overlay(self):
         if not getattr(self, "_sway_overlay", False):

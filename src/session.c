@@ -190,6 +190,7 @@ struct inner_runtime {
     uint64_t editor_tap_ms;
     bool editor_tap_moved;
     char windows_file[PATH_MAX];
+    char panel_file[PATH_MAX];
     uint64_t windows_next_update_ms;
     uint64_t editor_refocus_ms;
     struct {
@@ -718,6 +719,24 @@ static void direct_touch_up(struct inner_runtime *rt, int id)
     direct_touch_finish(rt);
 }
 
+static bool read_editor_panel_rect(const struct inner_runtime *rt,
+                                   double *x0, double *y0,
+                                   double *x1, double *y1)
+{
+    if (!rt || !rt->panel_file[0]) return false;
+    FILE *f = fopen(rt->panel_file, "r");
+    if (!f) return false;
+    int a = 0, b = 0, c = 0, d = 0;
+    int n = fscanf(f, "%d %d %d %d", &a, &b, &c, &d);
+    fclose(f);
+    if (n != 4 || c <= a || d <= b) return false;
+    if (x0) *x0 = a;
+    if (y0) *y0 = b;
+    if (x1) *x1 = c;
+    if (y1) *y1 = d;
+    return true;
+}
+
 static void ov_touch_down(void *ud, int id, double x, double y)
 {
     struct inner_runtime *rt = ud;
@@ -732,24 +751,28 @@ static void ov_touch_down(void *ud, int id, double x, double y)
             return;
         }
         if (rt->cfg.touch_mode == T2K_TOUCHPAD) {
-            /* Touchpad mode keeps relative drag/scroll semantics inside the
-             * menu (the cursor does not follow the finger), but a short tap
-             * clicks the UI element under the finger so visible menu
-             * buttons work directly. Worker taps are suppressed below. */
-            rt->input.touchpad_only = true;
-            rt->input.tap_managed = true;
-            if (!rt->editor_tap_valid) {
-                rt->editor_tap_valid = true;
-                rt->editor_tap_id = id;
-                rt->editor_tap_start_x = x;
-                rt->editor_tap_start_y = y;
-                rt->editor_tap_x = x;
-                rt->editor_tap_y = y;
-                rt->editor_tap_ms = t2k_mono_ms();
-                rt->editor_tap_moved = false;
-            } else {
-                rt->editor_tap_valid = false;
+            double px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+            bool on_panel = read_editor_panel_rect(rt, &px0, &py0, &px1, &py1) &&
+                            x >= px0 && x <= px1 && y >= py0 && y <= py1;
+            if (on_panel) {
+                /* Touches on the QuickMenu side panel act as direct touches on
+                 * its buttons. */
+                if (rt->editor_pressed) return;
+                rt->editor_touch = id;
+                rt->editor_pressed = true;
+                rt->vcur_x = x;
+                rt->vcur_y = y;
+                rt->vcur_init = true;
+                t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
+                t2k_overlay_track_cursor(&rt->overlay, x, y);
+                t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, true);
+                return;
             }
+            /* The rest of the screen is the touchpad: relative cursor motion
+             * and tap/drag/scroll via the touchpad worker, so a tap clicks at
+             * the visible cursor position rather than under the finger. */
+            rt->input.touchpad_only = true;
+            rt->input.tap_managed = false;
             t2k_input_touch_down(&rt->input, id, x, y);
             ov_touch_flush(rt);
             return;
@@ -827,12 +850,13 @@ static void ov_touch_move(void *ud, int id, double x, double y)
     struct inner_runtime *rt = ud;
     if (rt->editor_pid || rt->editor_request) {
         if (rt->editor_pid && rt->cfg.touch_mode == T2K_TOUCHPAD) {
-            if (rt->editor_tap_valid && rt->editor_tap_id == id) {
-                rt->editor_tap_x = x;
-                rt->editor_tap_y = y;
-                if (hypot(x - rt->editor_tap_start_x,
-                          y - rt->editor_tap_start_y) > 18.0)
-                    rt->editor_tap_moved = true;
+            if (rt->editor_pressed && rt->editor_touch == id) {
+                rt->vcur_x = x;
+                rt->vcur_y = y;
+                rt->vcur_init = true;
+                t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
+                t2k_overlay_track_cursor(&rt->overlay, x, y);
+                return;
             }
             t2k_input_touch_move(&rt->input, id, x, y);
             ov_touch_flush(rt);
@@ -921,26 +945,13 @@ static void ov_touch_up(void *ud, int id)
     T2K_INFO("touch up id=%d", id);
     if (rt->editor_pid || rt->editor_request) {
         if (rt->editor_pid && rt->cfg.touch_mode == T2K_TOUCHPAD) {
-            bool direct_tap = false;
-            double tx = 0.0, ty = 0.0;
-            if (rt->editor_tap_valid && rt->editor_tap_id == id) {
-                uint64_t elapsed = t2k_mono_ms() - rt->editor_tap_ms;
-                direct_tap = !rt->editor_tap_moved && elapsed <= 350;
-                tx = rt->editor_tap_x;
-                ty = rt->editor_tap_y;
-                rt->editor_tap_valid = false;
+            if (rt->editor_pressed && rt->editor_touch == id) {
+                t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, false);
+                rt->editor_pressed = false;
+                return;
             }
             t2k_input_touch_up(&rt->input, id);
             ov_touch_flush(rt);
-            if (direct_tap) {
-                rt->vcur_x = tx;
-                rt->vcur_y = ty;
-                rt->vcur_init = true;
-                t2k_overlay_vpointer_motion_absolute(&rt->overlay, tx, ty);
-                t2k_overlay_track_cursor(&rt->overlay, tx, ty);
-                t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, true);
-                t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, false);
-            }
             return;
         }
         if (rt->editor_pressed && rt->editor_touch == id) {
@@ -1639,6 +1650,7 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
     bool menu = rt->editor_request == 3 || confirm_exit;
     rt->editor_request = 0;
     rt->windows_file[0] = '\0';
+    rt->panel_file[0] = '\0';
     const char *dest = t2k_edit_target(path);
     if (!dest && !menu) { T2K_ERR("editor: no writable layout path"); return; }
     int pair[2] = { -1, -1 };
@@ -1655,6 +1667,10 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
         snprintf(rt->windows_file, sizeof(rt->windows_file),
                  "%s/touch2key-windows-%d.txt", runtime_dir(),
                  (int)getpid());
+        snprintf(rt->panel_file, sizeof(rt->panel_file),
+                 "%s/touch2key-panel-%d.txt", runtime_dir(),
+                 (int)getpid());
+        unlink(rt->panel_file);
         write_windows_file(rt, winbuf);
         rt->windows_next_update_ms = t2k_mono_ms() + 120;
     }
@@ -1680,6 +1696,7 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
                 setenv("T2K_CONFIRM_DELETE", rt->confirm_delete, 1);
             setenv("T2K_WINDOWS", winbuf, 1);
             setenv("T2K_WINDOWS_FILE", rt->windows_file, 1);
+            setenv("T2K_PANEL_FILE", rt->panel_file, 1);
         }
         setenv("T2K_EDITOR_NESTED", rt->nested_touch_fd >= 0 ? "1" : "", 1);
         setenv("T2K_LAUNCHES_GAME", rt->launches_game ? "1" : "0", 1);
@@ -1699,6 +1716,10 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
         if (rt->windows_file[0]) {
             unlink(rt->windows_file);
             rt->windows_file[0] = '\0';
+        }
+        if (rt->panel_file[0]) {
+            unlink(rt->panel_file);
+            rt->panel_file[0] = '\0';
         }
         T2K_ERR("editor: fork failed: %s", strerror(errno));
         return;
@@ -1779,6 +1800,10 @@ static bool edit_finish(struct inner_runtime *rt)
     if (rt->windows_file[0]) {
         unlink(rt->windows_file);
         rt->windows_file[0] = '\0';
+    }
+    if (rt->panel_file[0]) {
+        unlink(rt->panel_file);
+        rt->panel_file[0] = '\0';
     }
     if (rt->menu_fd >= 0) {
         /* Read one complete command only after a deliberate menu choice.
