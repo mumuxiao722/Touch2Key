@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-client-protocol.h>
@@ -80,6 +81,74 @@ typedef void (*wlr_xwayland_activate_fn)(void *xsurface, bool activated);
 static wlr_xwayland_activate_fn g_real_xwayland_activate;
 static bool g_xwayland_activate_resolved;
 static bool g_focus_loss_suppressed;
+/* Fullscreen GLFW/X11 games iconify themselves on FocusOut.  labwc normally
+ * hides the view and publishes WM_STATE=Iconic; GLFW then drops fullscreen
+ * monitor state and rejects the later restore attempt by re-iconifying.  The
+ * compositor view still gets minimized by labwc itself, so keep the X11
+ * metadata state Normal and let the next activation restore the same window. */
+typedef void (*wlr_xwayland_set_minimized_fn)(void *xsurface, bool minimized);
+static wlr_xwayland_set_minimized_fn g_real_xwayland_set_minimized;
+static bool g_xwayland_set_minimized_resolved;
+static bool g_minimize_suppress_logged;
+static void *g_recent_activated_surface;
+static uint64_t g_recent_activated_ms;
+
+static uint64_t shim_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* wlroots emits request_minimize from the XWM idle handler.  When a minimized
+ * fullscreen GLFW window is activated, labwc can briefly deliver FocusOut
+ * before the queued X11 SetInputFocus reaches XWayland (the pointer-follows-
+ * focus race).  GLFW then calls XIconifyWindow and asks to minimize itself
+ * right after being restored.  Drop such a minimize request that arrives
+ * immediately after activation; the view stays restored and focused. */
+typedef void (*wl_signal_emit_mutable_fn)(void *signal, void *data);
+static wl_signal_emit_mutable_fn g_real_wl_signal_emit_mutable;
+static bool g_wl_signal_emit_resolved;
+
+void wl_signal_emit_mutable(void *signal, void *data)
+{
+    if (!g_wl_signal_emit_resolved) {
+        g_wl_signal_emit_resolved = true;
+        g_real_wl_signal_emit_mutable = (wl_signal_emit_mutable_fn)
+            dlsym(RTLD_NEXT, "wl_signal_emit_mutable");
+    }
+    if (g_is_labwc && g_recent_activated_surface && data &&
+        shim_mono_ms() - g_recent_activated_ms < 500u) {
+        struct { void *surface; bool minimize; } *ev = data;
+        if (ev->surface == g_recent_activated_surface && ev->minimize) {
+            fprintf(stderr,
+                    "[touch2key-wlscale] dropping duplicate FocusOut minimize after activate\n");
+            return;
+        }
+    }
+    if (g_real_wl_signal_emit_mutable)
+        g_real_wl_signal_emit_mutable(signal, data);
+}
+
+void wlr_xwayland_surface_set_minimized(void *xsurface, bool minimized)
+{
+    init_real();
+    if (!g_xwayland_set_minimized_resolved) {
+        g_xwayland_set_minimized_resolved = true;
+        g_real_xwayland_set_minimized = (wlr_xwayland_set_minimized_fn)
+            dlsym(RTLD_NEXT, "wlr_xwayland_surface_set_minimized");
+    }
+    if (minimized && g_is_labwc) {
+        if (!g_minimize_suppress_logged) {
+            g_minimize_suppress_logged = true;
+            fprintf(stderr,
+                    "[touch2key-wlscale] keeping XWayland WM_STATE normal while view is minimized\n");
+        }
+        return;
+    }
+    if (g_real_xwayland_set_minimized)
+        g_real_xwayland_set_minimized(xsurface, minimized);
+}
 
 void wlr_xwayland_surface_activate(void *xsurface, bool activated)
 {
@@ -103,6 +172,14 @@ void wlr_xwayland_surface_activate(void *xsurface, bool activated)
     g_focus_loss_suppressed = false;
     if (g_real_xwayland_activate)
         g_real_xwayland_activate(xsurface, activated);
+    if (g_is_labwc) {
+        if (activated) {
+            g_recent_activated_surface = xsurface;
+            g_recent_activated_ms = shim_mono_ms();
+        } else if (g_recent_activated_surface == xsurface) {
+            g_recent_activated_surface = NULL;
+        }
+    }
 }
 
 static struct wl_proxy *g_viewporter;

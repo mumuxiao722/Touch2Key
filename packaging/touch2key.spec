@@ -96,9 +96,11 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
   visible while a native Wayland window is focused (without overwriting the
   software cursor image from the unfocused XWayland cursor), avoid reactivating
   the previous window during a window switch, disable the nested labwc root
-  desktop menu so blank-area clicks do not open the compositor menu, and make
-  Open Window invoke the system application chooser and launch entries via
-  gio/desktop-file activation
+  desktop menu so blank-area clicks do not open the compositor menu, keep
+  XWayland WM_STATE normal when labwc hides a minimized view and drop the
+  duplicate FocusOut minimize right after restoring it so GLFW games can be
+  restored reliably, and make Open Window invoke the system application
+  chooser and launch entries via gio/desktop-file activation
 
 * Thu Dec 24 2026 touch2key maintainers <noreply@example.invalid> - 0.1.1-1
 - Reduce overlay redraw and SHM upload work with cached controls,
