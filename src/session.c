@@ -1663,7 +1663,8 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
         return;
     }
     release_layout_inputs(rt);
-    bool send_keys = menu && t2k_overlay_mark_menu_target(&rt->overlay);
+    bool menu_target = t2k_overlay_mark_menu_target(&rt->overlay);
+    bool send_keys = menu && menu_target;
     char winbuf[8192];
     winbuf[0] = '\0';
     if (menu) {
@@ -2758,6 +2759,7 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
             restore_compositor_cursor(rt);
             rt->next_cursor_nudge_ms = now + 500;
         }
+        t2k_overlay_poll_focus_restore(&rt->overlay, now);
         uint64_t next = injection_paused ? 0 : t2k_input_tick(&rt->input, now);
         int timeout = rt->overlay.gate_raw_seen && rt->overlay.active_touch_count ? 20 : 100;
         /* The software cursor mirrors XWayland's pointer through XFixes.

@@ -2666,6 +2666,14 @@ static int (*g_x11_get_input_focus)(void *, unsigned long *, int *);
 static int (*g_x11_flush)(void *);
 static int (*g_x11_sync)(void *, int);
 static int (*g_x11_set_error_handler)(int (*)(void *, void *));
+static unsigned long (*g_x11_intern_atom)(void *, const char *, int);
+static int (*g_x11_get_window_property)(void *, unsigned long, unsigned long,
+                                        long, long, int, unsigned long,
+                                        unsigned long *, int *, unsigned long *,
+                                        unsigned long *, unsigned char **);
+static int (*g_x11_change_property)(void *, unsigned long, unsigned long,
+                                    unsigned long, int, int,
+                                    const unsigned char *, int);
 static struct t2k_xcursor_image *(*g_xfixes_get_image)(void *);
 static void (*g_xfixes_hide_cursor)(void *, unsigned long);
 static void (*g_xfixes_show_cursor)(void *, unsigned long);
@@ -2705,6 +2713,18 @@ static bool init_xfixes(void)
     g_x11_set_error_handler =
         (int (*)(int (*)(void *, void *)))dlsym(g_x11_lib,
                                                  "XSetErrorHandler");
+    g_x11_intern_atom =
+        (unsigned long (*)(void *, const char *, int))dlsym(g_x11_lib,
+                                                             "XInternAtom");
+    g_x11_get_window_property =
+        (int (*)(void *, unsigned long, unsigned long, long, long, int,
+                 unsigned long, unsigned long *, int *, unsigned long *,
+                 unsigned long *, unsigned char **))
+            dlsym(g_x11_lib, "XGetWindowProperty");
+    g_x11_change_property =
+        (int (*)(void *, unsigned long, unsigned long, unsigned long, int,
+                 int, const unsigned char *, int))
+            dlsym(g_x11_lib, "XChangeProperty");
     g_xfixes_get_image =
         (struct t2k_xcursor_image *(*)(void *))dlsym(g_xfixes_lib, "XFixesGetCursorImage");
     g_xfixes_hide_cursor =
@@ -4383,6 +4403,190 @@ bool t2k_overlay_reactivate_editor(struct t2k_overlay *ov)
     return false;
 }
 
+/* Some XWayland games advertise WM_HINTS input=False (ICCCM Globally Active).
+ * labwc then offers focus via WM_TAKE_FOCUS instead of focusing the view
+ * directly.  While the in-game UI has the compositor focus we suppress the
+ * XWayland deactivation, so such a game still believes it owns X11 focus and
+ * never answers a later focus offer; closing the UI would leave the seat with
+ * no keyboard focus (touch buttons/WASD output go nowhere).  Temporarily set
+ * InputHint for the captured X11 window while the UI is open so labwc can
+ * restore focus directly, then put the original hints back once it is active. */
+static unsigned long g_x11_restore_focus_win;
+static unsigned long g_x11_restore_focus_flags;
+static unsigned long g_x11_restore_focus_input;
+static bool g_x11_restore_focus_changed;
+static uint64_t g_x11_restore_focus_deadline_ms;
+
+static unsigned char *x11_get_prop(void *dpy, unsigned long win,
+                                   unsigned long prop, unsigned long *nitems,
+                                   int *format)
+{
+    if (!g_x11_get_window_property) return NULL;
+    unsigned long type = 0, after = 0;
+    unsigned char *data = NULL;
+    int fmt = 0;
+    unsigned long n = 0;
+    if (g_x11_get_window_property(dpy, win, prop, 0, 64, 0, 0, &type, &fmt,
+                                  &n, &after, &data) != 0 || !data)
+        return NULL;
+    if (nitems) *nitems = n;
+    if (format) *format = fmt;
+    return data;
+}
+
+static bool x11_str_eq_trimmed(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+    size_t la = strlen(a), lb = strlen(b);
+    while (la > 0 && (a[la - 1] == ' ' || a[la - 1] == '\t' ||
+                      a[la - 1] == '\r' || a[la - 1] == '\n')) la--;
+    while (lb > 0 && (b[lb - 1] == ' ' || b[lb - 1] == '\t' ||
+                      b[lb - 1] == '\r' || b[lb - 1] == '\n')) lb--;
+    return la == lb && memcmp(a, b, la) == 0;
+}
+
+static bool x11_window_matches_target(void *dpy, unsigned long win,
+                                      const char *title, const char *app)
+{
+    if (!g_x11_intern_atom) return false;
+    if (app && *app) {
+        unsigned long prop = g_x11_intern_atom(dpy, "WM_CLASS", 0);
+        unsigned long n = 0;
+        int fmt = 0;
+        unsigned char *data = x11_get_prop(dpy, win, prop, &n, &fmt);
+        if (data && fmt == 8 && n > 0) {
+            const char *inst = (const char *)data;
+            size_t l1 = strlen(inst);
+            const char *cls = l1 + 1 < n ? inst + l1 + 1 : NULL;
+            bool match = !strcmp(inst, app) || (cls && !strcmp(cls, app));
+            g_x11_free(data);
+            if (match) return true;
+        } else if (data) {
+            g_x11_free(data);
+        }
+    }
+    if (title && *title) {
+        unsigned long prop = g_x11_intern_atom(dpy, "_NET_WM_NAME", 0);
+        unsigned long n = 0;
+        int fmt = 0;
+        unsigned char *data = x11_get_prop(dpy, win, prop, &n, &fmt);
+        if (data && fmt == 8 && n > 0) {
+            char buf[256];
+            size_t len = n < sizeof(buf) - 1 ? n : sizeof(buf) - 1;
+            memcpy(buf, data, len);
+            buf[len] = 0;
+            bool match = x11_str_eq_trimmed(buf, title);
+            g_x11_free(data);
+            if (match) return true;
+        } else if (data) {
+            g_x11_free(data);
+        }
+        prop = g_x11_intern_atom(dpy, "WM_NAME", 0);
+        data = x11_get_prop(dpy, win, prop, &n, &fmt);
+        if (data && fmt == 8 && n > 0) {
+            char buf[256];
+            size_t len = n < sizeof(buf) - 1 ? n : sizeof(buf) - 1;
+            memcpy(buf, data, len);
+            buf[len] = 0;
+            bool match = x11_str_eq_trimmed(buf, title);
+            g_x11_free(data);
+            if (match) return true;
+        } else if (data) {
+            g_x11_free(data);
+        }
+    }
+    return false;
+}
+
+static void x11_restore_focus_hints(void)
+{
+    if (!g_x11_restore_focus_changed) return;
+    g_x11_restore_focus_changed = false;
+    if (!g_x11_display || !g_x11_intern_atom || !g_x11_change_property ||
+        !g_x11_restore_focus_win)
+        return;
+    unsigned long prop = g_x11_intern_atom(g_x11_display, "WM_HINTS", 0);
+    unsigned long n = 0;
+    int fmt = 0;
+    unsigned char *data = x11_get_prop(g_x11_display, g_x11_restore_focus_win,
+                                       prop, &n, &fmt);
+    if (!data) return;
+    if (fmt == 32 && n >= 2) {
+        unsigned long *h = (unsigned long *)data;
+        h[0] = g_x11_restore_focus_flags;
+        h[1] = g_x11_restore_focus_input;
+        g_x11_change_property(g_x11_display, g_x11_restore_focus_win, prop,
+                              prop, 32, 0, (const unsigned char *)h, (int)n);
+        if (g_x11_flush) g_x11_flush(g_x11_display);
+    }
+    g_x11_free(data);
+}
+
+static void x11_prepare_focus_restore(const char *title, const char *app)
+{
+    x11_restore_focus_hints();
+    if (!init_xfixes() || !g_x11_display || !g_x11_intern_atom ||
+        !g_x11_get_window_property || !g_x11_change_property)
+        return;
+    void *dpy = g_x11_display;
+    unsigned long root = g_x11_default_root_window(dpy);
+    unsigned long win = 0;
+    unsigned long prop_active = g_x11_intern_atom(dpy, "_NET_ACTIVE_WINDOW", 0);
+    unsigned long n = 0;
+    int fmt = 0;
+    unsigned char *data = x11_get_prop(dpy, root, prop_active, &n, &fmt);
+    if (data) {
+        if (fmt == 32 && n >= 1) win = ((unsigned long *)data)[0];
+        g_x11_free(data);
+    }
+    if (!win && g_x11_get_input_focus) {
+        int revert = 0;
+        g_x11_get_input_focus(dpy, &win, &revert);
+    }
+    if (win <= 1) return;
+    if (!x11_window_matches_target(dpy, win, title, app)) return;
+    unsigned long prop_hints = g_x11_intern_atom(dpy, "WM_HINTS", 0);
+    data = x11_get_prop(dpy, win, prop_hints, &n, &fmt);
+    if (!data) return;
+    if (fmt == 32 && n >= 2) {
+        unsigned long *h = (unsigned long *)data;
+        if ((h[0] & 1ul) && h[1] == 0) {
+            g_x11_restore_focus_win = win;
+            g_x11_restore_focus_flags = h[0];
+            g_x11_restore_focus_input = h[1];
+            h[0] |= 1ul;
+            h[1] = 1;
+            if (g_x11_change_property(dpy, win, prop_hints, prop_hints, 32, 0,
+                                      (const unsigned char *)h, (int)n) != 0) {
+                g_x11_restore_focus_changed = true;
+                g_x11_restore_focus_deadline_ms = t2k_mono_ms() + 1000;
+                if (g_x11_sync) g_x11_sync(dpy, 0);
+                else if (g_x11_flush) g_x11_flush(dpy);
+                T2K_INFO("overlay: enabled WM_HINTS input for focused XWayland window");
+            }
+        }
+    }
+    g_x11_free(data);
+}
+
+void t2k_overlay_poll_focus_restore(struct t2k_overlay *ov, uint64_t now)
+{
+    if (!g_x11_restore_focus_changed) return;
+    if (ov && ov->editing) {
+        g_x11_restore_focus_deadline_ms = now + 1000;
+        return;
+    }
+    if (ov && ov->menu_target && t2k_overlay_menu_target_focused(ov)) {
+        x11_restore_focus_hints();
+        return;
+    }
+    if (g_x11_restore_focus_deadline_ms &&
+        now >= g_x11_restore_focus_deadline_ms)
+        x11_restore_focus_hints();
+}
+
 bool t2k_overlay_restore_menu_target(struct t2k_overlay *ov)
 {
     if (!ov || !ov->menu_target || !ov->n_seat_ctx) return false;
@@ -4446,6 +4650,9 @@ bool t2k_overlay_mark_menu_target(struct t2k_overlay *ov)
     ov->menu_target = ov->ft_active_toplevel;
     if (t2k_overlay_editor_focused(ov) || !t2k_overlay_menu_target_focused(ov))
         ov->menu_target = NULL;
+    if (ov->menu_target)
+        x11_prepare_focus_restore(ov->menu_target->title,
+                                  ov->menu_target->app_id);
     return ov->menu_target != NULL;
 }
 

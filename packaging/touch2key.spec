@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           touch2key
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Touchscreen input overlay for Wayland
 URL:            https://github.com/mumuxiao722/Touch2Key
@@ -68,6 +68,10 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 %license %{_licensedir}/%{name}/LICENSE.usbip-server
 
 %changelog
+* Fri Dec 25 2026 touch2key maintainers <noreply@example.invalid> - 0.1.3-1
+- Restore keyboard focus to globally-active XWayland games after closing the
+  QuickMenu/editor by temporarily enabling WM_HINTS input for the captured
+  window, so WASD/ESC and other simulated keys reach the game again
 * Fri Dec 25 2026 touch2key maintainers <noreply@example.invalid> - 0.1.2-1
 - Detect fully transparent XWayland cursors as pointer-lock camera mode
   (fixes GLFW camera controls)

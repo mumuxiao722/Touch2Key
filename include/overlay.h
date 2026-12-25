@@ -323,6 +323,7 @@ bool t2k_overlay_reactivate_editor(struct t2k_overlay *ov);
 bool t2k_overlay_mark_menu_target(struct t2k_overlay *ov);
 bool t2k_overlay_menu_target_focused(const struct t2k_overlay *ov);
 bool t2k_overlay_restore_menu_target(struct t2k_overlay *ov);
+void t2k_overlay_poll_focus_restore(struct t2k_overlay *ov, uint64_t now);
 int t2k_overlay_toplevel_snapshot(const struct t2k_overlay *ov,
                                  struct t2k_toplevel_entry *out, int max);
 bool t2k_overlay_activate_toplevel_id(struct t2k_overlay *ov, uint64_t id);
