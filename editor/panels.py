@@ -2995,6 +2995,7 @@ def _build_settings_body(
         touchpad_card.set_visible(mode == "touchpad" or has_pad_region)
         gesture_card.set_visible(mode != "touchscreen_blocked")
         windows_card.set_visible(mode != "touchscreen_blocked")
+        hide_on_touch_row.set_visible(mode != "touchscreen_blocked")
 
     def select_touch_mode(button: Gtk.ToggleButton, mode: str) -> None:
         if not button.get_active():
@@ -3102,14 +3103,13 @@ def _build_settings_body(
             layout["touchscreen_hide_cursor"] = bool(value)
             _notify(changed)
 
-    cursor_body.append(
-        _switch_row(
-            tr('触摸屏幕时隐藏光标'),
-            tr('touchscreen_hide_cursor（默认开启）'),
-            hide_on_touch,
-            set_hide_on_touch,
-        )
+    hide_on_touch_row = _switch_row(
+        tr('触摸屏幕时隐藏光标'),
+        tr('touchscreen_hide_cursor（默认开启）'),
+        hide_on_touch,
+        set_hide_on_touch,
     )
+    cursor_body.append(hide_on_touch_row)
     body.append(cursor_card)
 
     # 触控板指针选项

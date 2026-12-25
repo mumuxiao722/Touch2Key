@@ -907,7 +907,7 @@ static void handle_touch_down(struct t2k_overlay *ov, int32_t id,
      * must not move, click, or hide the physical-mouse cursor.  While the
      * Touch2Key UI is open the pointer belongs to the GTK client and must
      * stay visible. */
-    if (!ov->editing && ov->cfg && ov->cfg->pointer.hide_on_touch &&
+    if (ov->cfg && ov->cfg->pointer.hide_on_touch &&
         (ov->cfg->touch_mode == T2K_TOUCHSCREEN || ov->direct_touch)) {
         ov->soft_cursor_touch_hidden = true;
         hide_soft_cursor(ov);
@@ -925,7 +925,7 @@ static void handle_touch_move(struct t2k_overlay *ov, int32_t id,
         ov->touch_handoff_pending = true;
     ov->last_touch_ms = t2k_mono_ms();
     /* Mode 3 touchscreen_blocked keeps the physical-mouse cursor visible. */
-    if (!ov->editing && ov->cfg &&
+    if (ov->cfg &&
         (ov->cfg->touch_mode == T2K_TOUCHSCREEN || ov->direct_touch)) {
         if (ov->cfg->pointer.hide_on_touch) {
             ov->soft_cursor_touch_hidden = true;
@@ -2072,14 +2072,6 @@ static void destroy_soft_cursor(struct t2k_overlay *ov)
 static void hide_soft_cursor(struct t2k_overlay *ov)
 {
     if (!ov) return;
-    /* The in-game menu always owns a visible pointer: neither hide-on-touch
-     * nor the idle timeout may hide it while the GTK UI is open. */
-    if (ov->editing) {
-        ov->soft_cursor_hidden = false;
-        ov->soft_cursor_auto_hidden = false;
-        ov->soft_cursor_touch_hidden = false;
-        return;
-    }
     if (ov->soft_cursor_touch_hidden && ov->nested_input && ov->cursor_shm) {
         struct t2k_nested_cursor_shm *shm =
             (struct t2k_nested_cursor_shm *)ov->cursor_shm;
@@ -2997,6 +2989,55 @@ static uint32_t *scale_cursor_argb(const uint32_t *src, int sw, int sh, int dw, 
     return dst;
 }
 
+static void apply_xcursor_image(struct t2k_overlay *ov,
+                                const struct t2k_xcursor_image *im)
+{
+    bool valid = im && im->width > 0 && im->height > 0 &&
+                 im->width < 512 && im->height < 512 && im->pixels;
+    if (!valid || !ov->soft_pos_valid) return;
+    if (ov->soft_serial_valid && ov->soft_serial == (unsigned long)im->cursor_serial)
+        return;
+    int sw = (int)im->width, sh = (int)im->height;
+    size_t n = (size_t)sw * (size_t)sh;
+    uint32_t *src = malloc(n * sizeof(*src));
+    if (!src) return;
+    for (size_t i = 0; i < n; i++) src[i] = (uint32_t)im->pixels[i];
+    uint32_t *out = src;
+    int ow = sw, oh = sh;
+    int ohx = im->xhot, ohy = im->yhot;
+    int target = soft_cursor_target_px(ov);
+    int maxdim = sw > sh ? sw : sh;
+    if (target > 0 && maxdim > 0 && maxdim != target) {
+        double f = (double)target / (double)maxdim;
+        int dw = (int)lround((double)sw * f);
+        int dh = (int)lround((double)sh * f);
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        if (dw <= 512 && dh <= 512) {
+            uint32_t *scaled = scale_cursor_argb(src, sw, sh, dw, dh);
+            if (scaled) {
+                out = scaled;
+                ow = dw;
+                oh = dh;
+                ohx = (int)lround((double)im->xhot * (double)dw / (double)sw);
+                ohy = (int)lround((double)im->yhot * (double)dh / (double)sh);
+                if (ohx < 0) ohx = 0;
+                if (ohy < 0) ohy = 0;
+                if (ohx >= dw) ohx = dw - 1;
+                if (ohy >= dh) ohy = dh - 1;
+            }
+        }
+    }
+    if (set_soft_cursor_image(ov, out, ow, oh, ohx, ohy)) {
+        ov->soft_serial = (unsigned long)im->cursor_serial;
+        ov->soft_serial_valid = true;
+        if (ov->soft_pos_valid)
+            update_soft_cursor_ex(ov, ov->soft_x, ov->soft_y, false);
+    }
+    if (out != src) free(out);
+    free(src);
+}
+
 static void sync_xcursor_image(struct t2k_overlay *ov)
 {
     if (!ov || ov->compositor_cursor) return;
@@ -3009,9 +3050,9 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
     if (ov->editing) {
         /* The in-game GTK UI owns input now.  The XWayland game may still
          * have a blank pointer-lock cursor (Minecraft uses a 16x16 transparent
-         * cursor), but that must not hide the pointer from the editor.  Keep
-         * the last visible game cursor image, reset any camera pointer warp
-         * baseline and keep the overlay software cursor visible. */
+         * cursor), but that must not hide the pointer from the editor.  Use a
+         * visible X cursor image for a consistent skin, while touch/idle
+         * cursor hiding still follows the layout settings. */
         ov->xwayland_input_focus = xwayland_has_input_focus();
         xwayland_query_pointer_pos(NULL, NULL);
         if (g_xptr_valid) {
@@ -3021,18 +3062,26 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
         }
         ov->xptr_sync_pending = false;
         ov->x_cursor_hidden = false;
-        ov->soft_cursor_auto_hidden = false;
-        ov->soft_cursor_touch_hidden = false;
-        ov->soft_cursor_hidden = false;
-        ov->cursor_last_motion_ms = now;
+        if (ov->cursor_last_motion_ms == 0)
+            ov->cursor_last_motion_ms = now;
         if (!ov->soft_pos_valid) {
             ov->soft_x = ov->width > 0 ? ov->width / 2.0 : 0.0;
             ov->soft_y = ov->height > 0 ? ov->height / 2.0 : 0.0;
             ov->soft_pos_valid = true;
         }
+        struct t2k_xcursor_image *eim = g_xfixes_get_image(g_x11_display);
+        if (eim) {
+            if (!xcursor_image_is_hidden(eim))
+                apply_xcursor_image(ov, eim);
+            g_x11_free(eim);
+        }
         if (!ov->editing_cursor_synced && ov->nested_input && ov->vpointer)
             t2k_overlay_vpointer_motion_absolute(ov, ov->soft_x, ov->soft_y);
         ov->editing_cursor_synced = true;
+        if (ov->cfg && ov->cfg->touch_mode == T2K_TOUCHSCREEN_BLOCKED) {
+            ov->soft_cursor_touch_hidden = true;
+            hide_soft_cursor(ov);
+        }
         update_soft_cursor_ex(ov, ov->soft_x, ov->soft_y, false);
         return;
     }
@@ -3171,52 +3220,7 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
         g_x11_free(im);
         return;
     }
-    bool valid = im->width > 0 && im->height > 0 &&
-                 im->width < 512 && im->height < 512 && im->pixels;
-    if (valid && ov->soft_pos_valid &&
-        (!ov->soft_serial_valid || ov->soft_serial != (unsigned long)im->cursor_serial)) {
-        int sw = (int)im->width, sh = (int)im->height;
-        size_t n = (size_t)sw * (size_t)sh;
-        uint32_t *src = malloc(n * sizeof(*src));
-        if (src) {
-            for (size_t i = 0; i < n; i++)
-                src[i] = (uint32_t)im->pixels[i];
-            uint32_t *out = src;
-            int ow = sw, oh = sh;
-            int ohx = im->xhot, ohy = im->yhot;
-            int target = soft_cursor_target_px(ov);
-            int maxdim = sw > sh ? sw : sh;
-            if (target > 0 && maxdim > 0 && maxdim != target) {
-                double f = (double)target / (double)maxdim;
-                int dw = (int)lround((double)sw * f);
-                int dh = (int)lround((double)sh * f);
-                if (dw < 1) dw = 1;
-                if (dh < 1) dh = 1;
-                if (dw <= 512 && dh <= 512) {
-                    uint32_t *scaled = scale_cursor_argb(src, sw, sh, dw, dh);
-                    if (scaled) {
-                        out = scaled;
-                        ow = dw;
-                        oh = dh;
-                        ohx = (int)lround((double)im->xhot * (double)dw / (double)sw);
-                        ohy = (int)lround((double)im->yhot * (double)dh / (double)sh);
-                        if (ohx < 0) ohx = 0;
-                        if (ohy < 0) ohy = 0;
-                        if (ohx >= dw) ohx = dw - 1;
-                        if (ohy >= dh) ohy = dh - 1;
-                    }
-                }
-            }
-            if (set_soft_cursor_image(ov, out, ow, oh, ohx, ohy)) {
-                ov->soft_serial = (unsigned long)im->cursor_serial;
-                ov->soft_serial_valid = true;
-                if (ov->soft_pos_valid)
-                    update_soft_cursor_ex(ov, ov->soft_x, ov->soft_y, false);
-            }
-            if (out != src) free(out);
-            free(src);
-        }
-    }
+    apply_xcursor_image(ov, im);
     g_x11_free(im);
 }
 
@@ -3269,18 +3273,23 @@ void t2k_overlay_poll_soft_cursor(struct t2k_overlay *ov)
         ov->last_soft_poll_ms = now;
         if (ov->editing) {
             /* Native Sway in-game UI runs as an unmanaged XWayland window.
-             * Hand the compositor cursor back to it and ignore the locked
-             * game's hidden cursor while the UI is mapped. */
+             * Ignore the locked game's hidden cursor while the UI is mapped,
+             * but still honour touch/idle cursor hiding for the editor. */
             ov->app_camera = false;
             ov->xwayland_cursor_hidden = false;
-            ov->compositor_cursor_auto_hidden = false;
             ov->compositor_capture_hidden = false;
-            ov->soft_cursor_hidden = false;
-            ov->soft_cursor_touch_hidden = false;
-            show_xwayland_cursor();
-            return;
+            if (ov->cfg && ov->cfg->touch_mode == T2K_TOUCHSCREEN_BLOCKED) {
+                ov->soft_cursor_hidden = true;
+                ov->soft_cursor_touch_hidden = true;
+            }
+            if (ov->compositor_cursor_auto_hidden ||
+                ov->soft_cursor_hidden || ov->soft_cursor_touch_hidden)
+                hide_xwayland_cursor();
+            else
+                show_xwayland_cursor();
+        } else {
+            poll_xwayland_cursor_visibility(ov);
         }
-        poll_xwayland_cursor_visibility(ov);
         if (!ov->compositor_cursor_auto_hidden &&
             !ov->xwayland_cursor_hidden &&
             ov->cursor_idle_hide_ms > 0 &&
@@ -3290,15 +3299,16 @@ void t2k_overlay_poll_soft_cursor(struct t2k_overlay *ov)
             ov->compositor_cursor_auto_hidden = true;
             hide_xwayland_cursor();
             detach_theme_pointer_cursor(ov);
-            t2k_overlay_hide_compositor_cursor(
-                ov, ov->pointer_hole_x, ov->pointer_hole_y);
+            if (!ov->editing)
+                t2k_overlay_hide_compositor_cursor(
+                    ov, ov->pointer_hole_x, ov->pointer_hole_y);
         }
         return;
     }
     if (ov->last_soft_poll_ms && now < ov->last_soft_poll_ms + 8) return;
     ov->last_soft_poll_ms = now;
     sync_soft_cursor_from_shared(ov);
-    if (!ov->editing && !ov->compositor_cursor && !ov->soft_cursor_hidden &&
+    if (!ov->compositor_cursor && !ov->soft_cursor_hidden &&
         !ov->soft_cursor_touch_hidden && !ov->x_cursor_hidden &&
         ov->cursor_idle_hide_ms > 0 && ov->cursor_last_motion_ms != 0 &&
         now > ov->cursor_last_motion_ms + ov->cursor_idle_hide_ms) {

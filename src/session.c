@@ -765,6 +765,7 @@ static void ov_touch_down(void *ud, int id, double x, double y)
                 rt->vcur_init = true;
                 t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
                 t2k_overlay_track_cursor(&rt->overlay, x, y);
+                t2k_overlay_note_cursor_motion(&rt->overlay);
                 t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, true);
                 return;
             }
@@ -785,6 +786,7 @@ static void ov_touch_down(void *ud, int id, double x, double y)
         rt->vcur_init = true;
         t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
         t2k_overlay_track_cursor(&rt->overlay, x, y);
+        t2k_overlay_note_cursor_motion(&rt->overlay);
         t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, true);
         return;
     }
@@ -856,6 +858,7 @@ static void ov_touch_move(void *ud, int id, double x, double y)
                 rt->vcur_init = true;
                 t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
                 t2k_overlay_track_cursor(&rt->overlay, x, y);
+                t2k_overlay_note_cursor_motion(&rt->overlay);
                 return;
             }
             t2k_input_touch_move(&rt->input, id, x, y);
@@ -870,6 +873,7 @@ static void ov_touch_move(void *ud, int id, double x, double y)
             rt->vcur_init = true;
             t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
             t2k_overlay_track_cursor(&rt->overlay, x, y);
+            t2k_overlay_note_cursor_motion(&rt->overlay);
         }
         return;
     }
@@ -1734,6 +1738,18 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
     rt->editor_tap_moved = false;
     rt->input.touchpad_only = (rt->cfg.touch_mode == T2K_TOUCHPAD);
     rt->overlay.editing = true;
+    rt->overlay.editing_cursor_synced = false;
+    if (rt->cfg.touch_mode == T2K_TOUCHSCREEN_BLOCKED ||
+        (rt->cfg.touch_mode == T2K_TOUCHSCREEN &&
+         rt->cfg.pointer.hide_on_touch)) {
+        rt->overlay.soft_cursor_auto_hidden = false;
+        t2k_overlay_hide_soft_cursor(&rt->overlay);
+    } else {
+        rt->overlay.soft_cursor_hidden = false;
+        rt->overlay.soft_cursor_auto_hidden = false;
+        rt->overlay.soft_cursor_touch_hidden = false;
+    }
+    rt->overlay.cursor_last_motion_ms = t2k_mono_ms();
     t2k_overlay_set_xwayland_focus_guard(&rt->overlay, true);
     t2k_overlay_redraw(&rt->overlay);
     T2K_INFO("editor opened pid=%d settings=%d", (int)pid, settings);
@@ -1771,10 +1787,17 @@ static void edit_apply(struct inner_runtime *rt, const struct t2k_config *next, 
     t2k_input_set_camera(&rt->input, camera);
     t2k_input_tick(&rt->input, t2k_mono_ms());
     rt->overlay.cursor_idle_hide_ms = rt->cfg.pointer.cursor_idle_hide_ms;
-    rt->overlay.soft_cursor_touch_hidden = false;
+    if (rt->cfg.touch_mode == T2K_TOUCHSCREEN_BLOCKED ||
+        (rt->cfg.touch_mode == T2K_TOUCHSCREEN &&
+         rt->cfg.pointer.hide_on_touch)) {
+        rt->overlay.soft_cursor_auto_hidden = false;
+        t2k_overlay_hide_soft_cursor(&rt->overlay);
+    } else {
+        rt->overlay.soft_cursor_touch_hidden = false;
+        t2k_overlay_note_cursor_motion(&rt->overlay);
+    }
     t2k_overlay_set_direct_touch(&rt->overlay, direct_touch_enabled(rt));
     t2k_overlay_set_touch_probe_mode(&rt->overlay, rt->native_layer_shell && !direct_touch_enabled(rt));
-    t2k_overlay_note_cursor_motion(&rt->overlay);
     T2K_INFO("layout applied touch_mode=%s name=%s", t2k_touch_mode_name(rt->cfg.touch_mode), rt->cfg.name);
 }
 

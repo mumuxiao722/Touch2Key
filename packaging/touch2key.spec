@@ -86,10 +86,12 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 - Keep touchpad-relative drags in QuickMenu while making short taps click
   the visible menu button under the finger
 - Disable nested wlroots explicit sync to avoid XWayland flicker/tearing
-- Keep the QuickMenu pointer always visible (ignore hide-on-touch and idle
-  auto-hide there), track direct-touch cursor in modes 2/3, drop numeric
-  prefixes from touch-mode buttons, and split QuickMenu touchpad input into
-  direct panel touches plus relative touchpad/tap-click elsewhere
+- Track direct-touch cursor in modes 2/3, drop numeric prefixes from
+  touch-mode buttons, split QuickMenu touchpad input into direct panel touches
+  plus relative touchpad/tap-click elsewhere, apply hide-on-touch/idle
+  auto-hide plus the same X cursor skin inside QuickMenu and the editor, and
+  hide the cursor in buttons-only mode under the GTK4 QuickMenu without a
+  hide-on-touch switch
 - Release XWayland focus/pointer lock after the in-game UI closes so switching
   to another window frees the cursor for that window, update the QuickMenu
   window list live as windows appear or disappear, keep the software cursor
