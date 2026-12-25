@@ -203,8 +203,25 @@ bool t2k_input_send_keys(struct t2k_input *in, const char *semantic, uint64_t no
 {
     struct action_spec action;
     char error[128];
-    if (in->menu_run.active ||
-        semantics_resolve(DEV_KBD, semantic, in->cfg->combo_delay_ms, &action, error, sizeof(error)))
+    if (in->menu_run.active || in->menu_mouse_active) return false;
+    if (semantic && !strncmp(semantic, "mouse:", 6)) {
+        if (semantics_resolve(DEV_MOUSE, semantic + 6,
+                              in->cfg->combo_delay_ms, &action,
+                              error, sizeof(error)))
+            return false;
+        if (action.kind == ACT_MOUSE_WHEEL) {
+            if (action.wheel_delta == 0) return false;
+            send_wheel(in, action.wheel_delta);
+            return true;
+        }
+        if (action.kind != ACT_MOUSE_BTN) return false;
+        in->menu_mouse_action = action;
+        in->menu_mouse_active = true;
+        in->menu_mouse_release_ms = now_ms + 35;
+        t2k_outputs_acquire(in->out, &action);
+        return true;
+    }
+    if (semantics_resolve(DEV_KBD, semantic, in->cfg->combo_delay_ms, &action, error, sizeof(error)))
         return false;
     if (action.kind == ACT_KEY) {
         action.kind = ACT_COMBO;
@@ -728,7 +745,9 @@ static bool finger_down_locked(struct t2k_input *in, int slot_idx, uint64_t now_
     double fx = slot->down_x, fy = slot->down_y;
     int li = -1, local = -1, rt_idx = -1;
     const struct t2k_control *c = NULL;
-    if (!hit_test_locked(in, oi, fx, fy, &li, &local, &rt_idx, &c)) {
+    bool hit = !in->touchpad_only &&
+               hit_test_locked(in, oi, fx, fy, &li, &local, &rt_idx, &c);
+    if (!hit) {
         /* Empty-area touches only drive the touchpad worker in touchpad mode.
          * Direct touches are handled in the session. Blocked mode
          * delivers empty touches to the overlay and swallows
@@ -1207,6 +1226,12 @@ uint64_t t2k_input_tick(struct t2k_input *in, uint64_t now_ms)
             call_notify = true;
         }
     }
+    if (in->menu_mouse_active && now_ms >= in->menu_mouse_release_ms) {
+        t2k_outputs_release(in->out, &in->menu_mouse_action);
+        in->menu_mouse_active = false;
+        memset(&in->menu_mouse_action, 0, sizeof(in->menu_mouse_action));
+    }
+    if (in->menu_mouse_active) next = in->menu_mouse_release_ms;
     struct t2k_combo_run *run = &in->menu_run;
     if (run->active && now_ms >= run->next_due_ms) {
         if (run->acquired == in->menu_keys.combo_len) {

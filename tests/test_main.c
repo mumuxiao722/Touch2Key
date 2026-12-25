@@ -867,6 +867,12 @@ static void test_keyboard_combo(void)
     CHECK(up >= 0 && find_rec_index(&e.out, 0, EV_KEY, KEY_LEFTCTRL, 0, mark) > up,
           "menu reverse release");
     mark = e.out.nrec;
+    CHECK(t2k_input_send_keys(&e.in, "mouse:left_button", 600), "menu mouse button");
+    CHECK(count_rec(&e.out, 2, EV_KEY, BTN_LEFT, 1, mark) == 1, "menu mouse press");
+    CHECK(t2k_input_tick(&e.in, 610) == 635, "menu mouse release deadline");
+    t2k_input_tick(&e.in, 635);
+    CHECK(count_rec(&e.out, 2, EV_KEY, BTN_LEFT, 0, mark) == 1, "menu mouse release");
+    mark = e.out.nrec;
     CHECK(t2k_input_send_keys(&e.in, "combo:left_alt+tab", 300), "menu cancel setup");
     t2k_input_release_controls(&e.in);
     t2k_input_tick(&e.in, 500);

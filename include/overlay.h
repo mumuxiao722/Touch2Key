@@ -48,6 +48,15 @@ struct t2k_overlay_touch_cb {
     void (*frame)(void *ud);
 };
 
+#define T2K_OVERLAY_TOPLEVEL_MAX 32
+struct t2k_toplevel_entry {
+    uint64_t id;
+    char title[128];
+    char app_id[128];
+    bool activated;
+    bool minimized;
+};
+
 struct t2k_overlay {
     const struct t2k_config *cfg;
     struct t2k_state *state;
@@ -177,6 +186,7 @@ struct t2k_overlay {
     struct t2k_ft_toplevel *ft_toplevels;
     void *ft_active_toplevel;
     struct t2k_ft_toplevel *menu_target;
+    uint64_t next_ft_id;
     uint64_t focus_seq;
     uint32_t vptr_down_buttons[8];
     int n_vptr_down_buttons;
@@ -313,6 +323,9 @@ bool t2k_overlay_reactivate_editor(struct t2k_overlay *ov);
 bool t2k_overlay_mark_menu_target(struct t2k_overlay *ov);
 bool t2k_overlay_menu_target_focused(const struct t2k_overlay *ov);
 bool t2k_overlay_restore_menu_target(struct t2k_overlay *ov);
+int t2k_overlay_toplevel_snapshot(const struct t2k_overlay *ov,
+                                 struct t2k_toplevel_entry *out, int max);
+bool t2k_overlay_activate_toplevel_id(struct t2k_overlay *ov, uint64_t id);
 void t2k_overlay_set_xwayland_focus_guard(struct t2k_overlay *ov, bool guard);
 void t2k_overlay_reset_touch_state(struct t2k_overlay *ov);
 void t2k_overlay_set_pointer_hole(struct t2k_overlay *ov, bool active, double x, double y);

@@ -2,6 +2,8 @@
 """Session controls and management of validated layout copies."""
 import json
 import re
+import shlex
+import shutil
 import subprocess
 import uuid
 import os
@@ -128,6 +130,84 @@ def native_canvas(window, canvas):
 # surface still receives pointer and keyboard input, so nothing minimizes.
 def _sway_x11_enabled():
     return os.environ.get("T2K_EDITOR_SWAY_X11") == "1"
+
+
+def _uses_sway_layer_shell():
+    return bool(
+        os.environ.get("SWAYSOCK") and
+        not os.environ.get("T2K_EDITOR_NESTED") and
+        not _sway_x11_enabled()
+    )
+
+
+def _desktop_application_entries():
+    """Return (name, app_id, shell_command) for launchable desktop apps."""
+    home = os.environ.get("HOME", "")
+    data_home = os.environ.get("XDG_DATA_HOME") or (
+        os.path.join(home, ".local/share") if home else "")
+    dirs = []
+    if data_home:
+        dirs.append(os.path.join(data_home, "applications"))
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    for base in data_dirs.split(":"):
+        if base:
+            dirs.append(os.path.join(base, "applications"))
+    seen = set()
+    entries = []
+    for folder in dirs:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".desktop") or name in seen:
+                continue
+            path = os.path.join(folder, name)
+            info = {}
+            in_main = False
+            try:
+                with open(path, encoding="utf-8", errors="replace") as stream:
+                    for raw in stream:
+                        line = raw.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        if line.startswith("["):
+                            in_main = line == "[Desktop Entry]"
+                            continue
+                        if not in_main or "=" not in line:
+                            continue
+                        key, value = line.split("=", 1)
+                        if key in ("Type", "Name", "Exec", "TryExec", "Hidden", "NoDisplay"):
+                            info.setdefault(key.strip(), value.strip())
+            except OSError:
+                continue
+            if info.get("Type") != "Application":
+                continue
+            if info.get("Hidden", "").lower() == "true" or info.get("NoDisplay", "").lower() == "true":
+                continue
+            try_exec = info.get("TryExec", "")
+            if try_exec and shutil.which(try_exec) is None:
+                continue
+            title = info.get("Name", "").strip()
+            exec_line = info.get("Exec", "").strip()
+            if not title or not exec_line:
+                continue
+            try:
+                tokens = shlex.split(exec_line)
+            except ValueError:
+                continue
+            argv = []
+            for token in tokens:
+                cleaned = re.sub(r"%[fFuUdDnNickvm]", "", token)
+                cleaned = cleaned.replace("%%", "%")
+                if cleaned:
+                    argv.append(cleaned)
+            if not argv:
+                continue
+            seen.add(name)
+            entries.append((title, name[:-8], shlex.join(argv)))
+    entries.sort(key=lambda item: (item[0].casefold(), item[1]))
+    return entries
 
 
 def _sway_x11_output_size():
@@ -480,6 +560,9 @@ class QuickMenu(Gtk.ApplicationWindow):
         scene = tr('相机') if os.environ.get("T2K_LIVE_SCENE") == "camera" else "GUI"
         self.note(trf('当前布局  ·  {0}    /    {1}', layout_name(self.layout, self.path), scene))
         self.body.append(self.button(tr('切换布局'), self.layouts))
+        if not _uses_sway_layer_shell():
+            self.body.append(self.button(tr('窗口切换'), self.windows))
+            self.body.append(self.button(tr('打开窗口'), self.open_window))
         self.note(tr('触摸模式  ·  自动保存到当前布局'))
         current = os.environ.get("T2K_LIVE_MODE") or self.layout.get("touch_mode", "touchpad")
         modes = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, homogeneous=True)
@@ -502,6 +585,70 @@ class QuickMenu(Gtk.ApplicationWindow):
         error = os.environ.pop("T2K_MENU_ERROR", "")
         if error:
             self.message(error)
+
+    def windows(self):
+        self.page(tr('窗口切换'), self.home)
+        self.note(tr('选择要切换的窗口'))
+        raw = os.environ.get("T2K_WINDOWS", "")
+        rows = []
+        for line in raw.splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            wid_s, flags_s, app, title = parts
+            try:
+                wid = int(wid_s)
+                flags = int(flags_s)
+            except ValueError:
+                continue
+            app = app.strip()
+            title = title.strip()
+            label = title or app or tr('未命名窗口')
+            if app and app not in label:
+                label = f"{label} [{app}]"
+            tags = []
+            if flags & 1:
+                tags.append(tr('当前'))
+            if flags & 2:
+                tags.append(tr('已最小化'))
+            if tags:
+                label = f"{label}  ·  " + " / ".join(tags)
+            rows.append((wid, label, flags))
+        if not rows:
+            self.note(tr('没有可切换的窗口'))
+            return
+        for wid, label, flags in rows:
+            self.body.append(self.button(
+                label, lambda w=wid: self.send(f"window {w}"),
+                "suggested-action" if flags & 1 else None,
+            ))
+
+    def open_window(self):
+        self.page(tr('打开窗口'), self.home)
+        self.note(tr('选择要打开的应用'))
+        entries = _desktop_application_entries()
+        if not entries:
+            self.note(tr('没有可打开的应用'))
+            return
+        for title, _app_id, command in entries[:160]:
+            self.body.append(self.button(
+                title, lambda c=command: self.launch_application(c)))
+
+    def launch_application(self, command):
+        try:
+            subprocess.Popen(
+                ["/bin/sh", "-c", command],
+                cwd=os.path.expanduser("~"),
+                env=os.environ.copy(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self.message(str(exc))
+            return
+        self.dismiss()
 
     def languages(self, notice=None):
         self.page(tr('界面语言'), self.home)

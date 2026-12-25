@@ -79,7 +79,13 @@ struct t2k_input {
     struct t2k_worker *worker;
     struct action_spec menu_keys;
     struct t2k_combo_run menu_run;
+    struct action_spec menu_mouse_action;
+    bool menu_mouse_active;
+    uint64_t menu_mouse_release_ms;
     bool tap_managed;
+    /* While the in-game UI is open in touchpad mode, every screen touch is
+     * a touchpad gesture: never hit-test layout controls or emit game keys. */
+    bool touchpad_only;
     bool action_cancel_pending;
     struct t2k_ctl_action_state actions[2][T2K_MAX_CONTROLS];
     struct t2k_slot slots[T2K_MAX_SLOTS];

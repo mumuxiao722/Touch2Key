@@ -36,10 +36,10 @@ struct t2k_nested_cursor_shm {
     int32_t valid;
     int32_t x_q8;
     int32_t y_q8;
-    /* Set while Touch2Key's in-game GTK UI owns keyboard focus. The wlscale
-     * shim then suppresses XWayland focus-loss notifications so fullscreen
-     * GLFW/X11 games (e.g. Minecraft) do not auto-iconify themselves when the
-     * overlay UI opens. */
+    /* Nested sessions suppress XWayland deactivation while focus moves to
+     * native Wayland windows (Touch2Key UI, launcher windows, etc.).  This
+     * keeps fullscreen GLFW/X11 games from auto-iconifying themselves and
+     * handing focus to the launcher behind them. */
     uint32_t guard_xwayland_focus;
 };
 

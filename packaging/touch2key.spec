@@ -70,7 +70,7 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 %changelog
 * Fri Dec 25 2026 touch2key maintainers <noreply@example.invalid> - 0.1.2-1
 - Detect fully transparent XWayland cursors as pointer-lock camera mode
-  (fixes Minecraft camera controls)
+  (fixes GLFW camera controls)
 - Preserve XWayland focus while the in-game GTK UI is open so fullscreen
   GLFW/X11 games do not auto-minimize and hand focus to their launcher
 - Restore the previous game window when the UI closes
@@ -80,6 +80,12 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
   overlay damage when camera controls switch
 - Run the native Sway in-game UI as an unmanaged XWayland surface so it
   cannot deactivate and auto-iconify a fullscreen X11 game
+- Add a QuickMenu window switcher and nested labwc Alt+Tab bindings
+- Add a QuickMenu application launcher and mouse buttons in the send-keys
+  panel; hide switcher/launcher on native Sway layer-shell QuickMenu
+- Keep touchpad-relative drags in QuickMenu while making short taps click
+  the visible menu button under the finger
+- Disable nested wlroots explicit sync to avoid XWayland flicker/tearing
 
 * Thu Dec 24 2026 touch2key maintainers <noreply@example.invalid> - 0.1.1-1
 - Reduce overlay redraw and SHM upload work with cached controls,

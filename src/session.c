@@ -183,6 +183,12 @@ struct inner_runtime {
     char confirm_delete[PATH_MAX];
     int editor_touch;
     bool editor_pressed;
+    bool editor_tap_valid;
+    int editor_tap_id;
+    double editor_tap_start_x, editor_tap_start_y;
+    double editor_tap_x, editor_tap_y;
+    uint64_t editor_tap_ms;
+    bool editor_tap_moved;
     uint64_t editor_refocus_ms;
     struct {
         struct t2k_control *ctl;
@@ -716,13 +722,37 @@ static void ov_touch_down(void *ud, int id, double x, double y)
     if (rt->editor_pid || rt->editor_request) {
         /* Isolated and nested touchscreens do not reach GTK directly. Use
          * one pointer only while the editor owns the active output. */
-        if (!rt->editor_pid || rt->editor_pressed) return;
+        if (!rt->editor_pid) return;
         if (!rt->native_layer_shell &&
             !t2k_overlay_editor_focused(&rt->overlay)) {
             if (rt->nested_touch_fd >= 0)
                 t2k_overlay_reactivate_editor(&rt->overlay);
             return;
         }
+        if (rt->cfg.touch_mode == T2K_TOUCHPAD) {
+            /* Touchpad mode keeps relative drag/scroll semantics inside the
+             * menu (the cursor does not follow the finger), but a short tap
+             * clicks the UI element under the finger so visible menu
+             * buttons work directly. Worker taps are suppressed below. */
+            rt->input.touchpad_only = true;
+            rt->input.tap_managed = true;
+            if (!rt->editor_tap_valid) {
+                rt->editor_tap_valid = true;
+                rt->editor_tap_id = id;
+                rt->editor_tap_start_x = x;
+                rt->editor_tap_start_y = y;
+                rt->editor_tap_x = x;
+                rt->editor_tap_y = y;
+                rt->editor_tap_ms = t2k_mono_ms();
+                rt->editor_tap_moved = false;
+            } else {
+                rt->editor_tap_valid = false;
+            }
+            t2k_input_touch_down(&rt->input, id, x, y);
+            ov_touch_flush(rt);
+            return;
+        }
+        if (rt->editor_pressed) return;
         rt->editor_touch = id;
         rt->editor_pressed = true;
         t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
@@ -790,6 +820,18 @@ static void ov_touch_move(void *ud, int id, double x, double y)
 {
     struct inner_runtime *rt = ud;
     if (rt->editor_pid || rt->editor_request) {
+        if (rt->editor_pid && rt->cfg.touch_mode == T2K_TOUCHPAD) {
+            if (rt->editor_tap_valid && rt->editor_tap_id == id) {
+                rt->editor_tap_x = x;
+                rt->editor_tap_y = y;
+                if (hypot(x - rt->editor_tap_start_x,
+                          y - rt->editor_tap_start_y) > 18.0)
+                    rt->editor_tap_moved = true;
+            }
+            t2k_input_touch_move(&rt->input, id, x, y);
+            ov_touch_flush(rt);
+            return;
+        }
         if (rt->editor_pressed && rt->editor_touch == id &&
             (rt->native_layer_shell ||
              t2k_overlay_editor_focused(&rt->overlay)))
@@ -867,6 +909,29 @@ static void ov_touch_up(void *ud, int id)
     struct inner_runtime *rt = ud;
     T2K_INFO("touch up id=%d", id);
     if (rt->editor_pid || rt->editor_request) {
+        if (rt->editor_pid && rt->cfg.touch_mode == T2K_TOUCHPAD) {
+            bool direct_tap = false;
+            double tx = 0.0, ty = 0.0;
+            if (rt->editor_tap_valid && rt->editor_tap_id == id) {
+                uint64_t elapsed = t2k_mono_ms() - rt->editor_tap_ms;
+                direct_tap = !rt->editor_tap_moved && elapsed <= 350;
+                tx = rt->editor_tap_x;
+                ty = rt->editor_tap_y;
+                rt->editor_tap_valid = false;
+            }
+            t2k_input_touch_up(&rt->input, id);
+            ov_touch_flush(rt);
+            if (direct_tap) {
+                rt->vcur_x = tx;
+                rt->vcur_y = ty;
+                rt->vcur_init = true;
+                t2k_overlay_vpointer_motion_absolute(&rt->overlay, tx, ty);
+                t2k_overlay_track_cursor(&rt->overlay, tx, ty);
+                t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, true);
+                t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, false);
+            }
+            return;
+        }
         if (rt->editor_pressed && rt->editor_touch == id) {
             t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, false);
             rt->editor_pressed = false;
@@ -947,6 +1012,7 @@ static void ov_touch_cancel(void *ud)
     rt->drag.ctl = NULL;
     if (rt->editor_pressed) t2k_overlay_release_buttons(&rt->overlay);
     rt->editor_pressed = false;
+    rt->editor_tap_valid = false;
     gesture_cancel(rt);
     if (direct_touch_enabled(rt)) {
         if (rt->direct_scroll_active)
@@ -1307,13 +1373,25 @@ static void session_begin_pause(struct inner_runtime *rt,
 #endif
 }
 
+static void sync_pointer_before_button(struct inner_runtime *rt)
+{
+    if (rt->native_layer_shell || rt->overlay.editing ||
+        t2k_overlay_camera_locked(&rt->overlay))
+        return;
+    t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
+    /* XWayland may ignore an absolute warp while the app has an X11 pointer
+     * grab; use the same relative-preposition fallback as direct touch so a
+     * touchpad click always lands at the displayed cursor position. */
+    t2k_overlay_vpointer_touch_down_absolute(&rt->overlay,
+                                             rt->vcur_x, rt->vcur_y);
+}
+
 static void flush_pending_buttons(struct inner_runtime *rt)
 {
     if (rt->npbtn <= 0) return;
     if (rt->defer_vpointer_on_touch) {
         if (t2k_overlay_touch_active(&rt->overlay)) return;
-        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
+        sync_pointer_before_button(rt);
         for (int i = 0; i < rt->npbtn; i++)
             t2k_overlay_vpointer_button(&rt->overlay, rt->pbtn[i].button, rt->pbtn[i].pressed);
         rt->npbtn = 0;
@@ -1331,14 +1409,11 @@ static void flush_pending_buttons(struct inner_runtime *rt)
          * fingers have lifted. */
         if (has_right) return;
     }
-    if (!rt->native_layer_shell && !t2k_overlay_camera_locked(&rt->overlay)) {
-        /* Re-anchor the pass-through hole at the virtual cursor before
-         * delivering mouse buttons; never defer a button release waiting for
-         * focus changes, which could otherwise leave a click stuck down.
-         * Pointer-locked games treat an absolute warp as a camera jump. */
-        t2k_overlay_set_pointer_hole(&rt->overlay, true, rt->vcur_x, rt->vcur_y);
-        t2k_overlay_vpointer_motion_absolute(&rt->overlay, rt->vcur_x, rt->vcur_y);
-    }
+    /* Re-anchor the pass-through hole at the virtual cursor before
+     * delivering mouse buttons; never defer a button release waiting for
+     * focus changes, which could otherwise leave a click stuck down.
+     * Pointer-locked games treat an absolute warp as a camera jump. */
+    sync_pointer_before_button(rt);
     for (int i = 0; i < rt->npbtn; i++)
         t2k_overlay_vpointer_button(&rt->overlay, rt->pbtn[i].button, rt->pbtn[i].pressed);
     rt->npbtn = 0;
@@ -1533,6 +1608,30 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
             setenv("T2K_CONFIRM_EXIT", confirm_exit ? "1" : "0", 1);
             if (rt->confirm_delete[0])
                 setenv("T2K_CONFIRM_DELETE", rt->confirm_delete, 1);
+            struct t2k_toplevel_entry wins[T2K_OVERLAY_TOPLEVEL_MAX];
+            int nw = t2k_overlay_toplevel_snapshot(&rt->overlay, wins,
+                                                   T2K_OVERLAY_TOPLEVEL_MAX);
+            char winbuf[8192];
+            size_t woff = 0;
+            winbuf[0] = '\0';
+            for (int wi = 0; wi < nw; wi++) {
+                char title[128], app[128];
+                snprintf(title, sizeof(title), "%s", wins[wi].title);
+                snprintf(app, sizeof(app), "%s", wins[wi].app_id);
+                for (char *p = title; *p; p++)
+                    if ((unsigned char)*p < 0x20) *p = ' ';
+                for (char *p = app; *p; p++)
+                    if ((unsigned char)*p < 0x20) *p = ' ';
+                int wrote = snprintf(winbuf + woff, sizeof(winbuf) - woff,
+                                     "%llu\t%d\t%s\t%s\n",
+                                     (unsigned long long)wins[wi].id,
+                                     (wins[wi].activated ? 1 : 0) |
+                                     (wins[wi].minimized ? 2 : 0),
+                                     app, title);
+                if (wrote < 0 || (size_t)wrote >= sizeof(winbuf) - woff) break;
+                woff += (size_t)wrote;
+            }
+            setenv("T2K_WINDOWS", winbuf, 1);
         }
         setenv("T2K_EDITOR_NESTED", rt->nested_touch_fd >= 0 ? "1" : "", 1);
         setenv("T2K_LAUNCHES_GAME", rt->launches_game ? "1" : "0", 1);
@@ -1556,6 +1655,11 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
     rt->menu_error[0] = 0;
     rt->confirm_delete[0] = 0;
     rt->editor_pid = pid;
+    rt->editor_pressed = false;
+    rt->editor_touch = -1;
+    rt->editor_tap_valid = false;
+    rt->editor_tap_moved = false;
+    rt->input.touchpad_only = (rt->cfg.touch_mode == T2K_TOUCHPAD);
     rt->overlay.editing = true;
     t2k_overlay_set_xwayland_focus_guard(&rt->overlay, true);
     t2k_overlay_redraw(&rt->overlay);
@@ -1588,6 +1692,8 @@ static void edit_apply(struct inner_runtime *rt, const struct t2k_config *next, 
         memcpy(rt->state.current_layer, layers, sizeof(layers));
     t2k_state_set_screen(&rt->state, &rt->cfg, rt->overlay.width, rt->overlay.height);
     t2k_input_init(&rt->input, &rt->cfg, &rt->state, &rt->outputs, &rt->worker);
+    rt->input.touchpad_only = rt->overlay.editing &&
+                              rt->cfg.touch_mode == T2K_TOUCHPAD;
     t2k_input_set_exit_cb(&rt->input, request_exit_cb, rt);
     t2k_input_set_camera(&rt->input, camera);
     t2k_input_tick(&rt->input, t2k_mono_ms());
@@ -1606,10 +1712,14 @@ static bool edit_finish(struct inner_runtime *rt)
     if (result == 0 || (result < 0 && errno == EINTR)) return false;
     rt->editor_pid = 0;
     rt->overlay.editing = false;
-    t2k_overlay_set_xwayland_focus_guard(&rt->overlay, false);
+    rt->overlay.pending_redraw = true;
+    t2k_input_release_all(&rt->input);
+    rt->input.touchpad_only = false;
     t2k_overlay_restore_menu_target(&rt->overlay);
     rt->overlay.pending_redraw = true;
     rt->editor_pressed = false;
+    rt->editor_tap_valid = false;
+    rt->npbtn = 0;
     t2k_overlay_release_buttons(&rt->overlay);
     t2k_overlay_touch_gate_clear(&rt->overlay);
     rt->overlay.gate_discard_before_us = t2k_mono_us();
@@ -1839,6 +1949,8 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
 
     /* 3. input engine bound to overlay touch callbacks (no EVIOCGRAB) */
     t2k_input_init(&rt->input, &rt->cfg, &rt->state, &rt->outputs, &rt->worker);
+    rt->input.touchpad_only = rt->overlay.editing &&
+                              rt->cfg.touch_mode == T2K_TOUCHPAD;
     t2k_input_set_exit_cb(&rt->input, request_exit_cb, rt);
     struct t2k_overlay_touch_cb tcb;
     memset(&tcb, 0, sizeof(tcb));
@@ -2339,6 +2451,13 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         }
         if (!rt->editor_pid && !session_paused) {
             const char *cmd = rt->menu_command;
+            if (!strncmp(cmd, "window ", 7)) {
+                unsigned long long wid = strtoull(cmd + 7, NULL, 10);
+                if (!t2k_overlay_activate_toplevel_id(&rt->overlay, wid))
+                    T2K_WARN("window switch failed id=%llu", wid);
+                else
+                    T2K_INFO("window switch id=%llu", wid);
+            }
             if (!strcmp(cmd, rt->launches_game ? "exit-game" : "exit-tool")) {
                 snprintf(exit_reason, sizeof(exit_reason), "confirmed %s", rt->launches_game ? "exit-game" : "exit-tool");
                 break;
@@ -2794,7 +2913,9 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         }
         if (!iso_pause_injection) flush_pending_buttons(rt);
         if (pr > 0 && rt->mouse_fd >= 0 && (pfds[1].revents & POLLIN)) {
-            if (iso_pause_injection || rt->editor_pid) {
+            bool editor_touchpad = rt->editor_pid &&
+                                   rt->cfg.touch_mode == T2K_TOUCHPAD;
+            if (iso_pause_injection || (rt->editor_pid && !editor_touchpad)) {
                 struct input_event discard[64];
                 while (read(rt->mouse_fd, discard, sizeof(discard)) > 0) {}
             } else {
@@ -3326,6 +3447,11 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
                     "    <followMouse>no</followMouse>\n"
                     "    <raiseOnFocus>no</raiseOnFocus>\n"
                     "  </focus>\n"
+                    "  <keyboard>\n"
+                    "    <keybind key=\"A-Tab\"><action name=\"NextWindow\" /></keybind>\n"
+                    "    <keybind key=\"A-S-Tab\"><action name=\"PreviousWindow\" /></keybind>\n"
+                    "    <keybind key=\"A-Escape\"><action name=\"NextWindow\" /></keybind>\n"
+                    "  </keyboard>\n"
                     "  <mouse>\n"
                     "    <default />\n"
                     "    <context name=\"Client\">\n"
@@ -3425,6 +3551,9 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
         prctl(PR_SET_PDEATHSIG, SIGKILL); /* no orphan wlroots window if launcher is SIGKILLed */
         setenv("WLR_BACKENDS", "wayland", 1);
         setenv("WLR_RENDERER", "gles2", 1);
+        /* Nested wlroots explicit sync can flicker/tear with XWayland games
+         * under the host compositor; fall back to implicit buffer sync. */
+        setenv("WLR_RENDER_NO_EXPLICIT_SYNC", "1", 1);
         setenv("WLR_LIBINPUT_NO_DEVICES", "1", 1);
         unsetenv("DISPLAY");
         if (have_shim) {

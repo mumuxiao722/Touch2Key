@@ -489,6 +489,7 @@ static bool handoff_pointer_seat(const struct t2k_overlay *ov,
 struct t2k_ft_toplevel {
     struct t2k_overlay *ov;
     struct zwlr_foreign_toplevel_handle_v1 *handle;
+    uint64_t id;
     bool activated;
     bool minimized;
     bool on_target;
@@ -646,6 +647,7 @@ static void ft_manager_toplevel(void *data,
     }
     t->ov = ov;
     t->handle = handle;
+    t->id = ++ov->next_ft_id;
     t->next = ov->ft_toplevels;
     ov->ft_toplevels = t;
     zwlr_foreign_toplevel_handle_v1_add_listener(handle, &ft_handle_listener, t);
@@ -3053,11 +3055,13 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
         if (!ov->pointer_on_overlay && !ov->x_cursor_hidden) {
             ov->x_cursor_hidden = true;
             hide_soft_cursor(ov);
+            T2K_INFO("overlay: X cursor hidden (camera lock)");
         }
         g_x11_free(im);
         return;
     } else if (ov->x_cursor_hidden) {
         ov->x_cursor_hidden = false;
+        T2K_INFO("overlay: X cursor visible (camera unlock)");
         /* Leaving camera / pointer-lock mode restores the X cursor. Make the
          * overlay software cursor visible immediately at the synchronized
          * pointer position; do not wait for another pointer movement. */
@@ -4359,6 +4363,45 @@ bool t2k_overlay_restore_menu_target(struct t2k_overlay *ov)
     return true;
 }
 
+int t2k_overlay_toplevel_snapshot(const struct t2k_overlay *ov,
+                                 struct t2k_toplevel_entry *out, int max)
+{
+    if (!ov || !out || max <= 0) return 0;
+    int n = 0;
+    for (const struct t2k_ft_toplevel *t = ov->ft_toplevels;
+         t && n < max; t = t->next) {
+        if (!t->handle) continue;
+        if (!strcmp(t->app_id, "io.touch2key.Editor") ||
+            !strcmp(t->title, "Touch2Key Editor") ||
+            !strcmp(t->title, "Touch2Key Menu") ||
+            !strcmp(t->title, "Touch2Key 编辑器") ||
+            !strcmp(t->title, "Touch2Key 菜单"))
+            continue;
+        struct t2k_toplevel_entry *e = &out[n++];
+        memset(e, 0, sizeof(*e));
+        e->id = t->id;
+        e->activated = t->activated;
+        e->minimized = t->minimized;
+        snprintf(e->title, sizeof(e->title), "%s", t->title);
+        snprintf(e->app_id, sizeof(e->app_id), "%s", t->app_id);
+    }
+    return n;
+}
+
+bool t2k_overlay_activate_toplevel_id(struct t2k_overlay *ov, uint64_t id)
+{
+    if (!ov || !id || !ov->n_seat_ctx) return false;
+    const struct ovl_seat_ctx *ctx = ov->seat_ctx[0];
+    if (!ctx || !ctx->seat) return false;
+    for (struct t2k_ft_toplevel *t = ov->ft_toplevels; t; t = t->next) {
+        if (t->id != id || !t->handle) continue;
+        zwlr_foreign_toplevel_handle_v1_activate(t->handle, ctx->seat);
+        wl_display_flush(ov->display);
+        return true;
+    }
+    return false;
+}
+
 bool t2k_overlay_menu_target_focused(const struct t2k_overlay *ov)
 {
     const struct t2k_ft_toplevel *t = ov->menu_target;
@@ -4394,6 +4437,7 @@ void t2k_overlay_reset_touch_state(struct t2k_overlay *ov)
     ov->active_touch_count = 0;
     ov->last_touch_ms = 0;
     ov->ext_pointer_active = false;
+    ov->touch_camera = false;
 }
 
 static void refresh_input_region(struct t2k_overlay *ov)
@@ -4484,6 +4528,11 @@ int t2k_overlay_enable_nested_input(struct t2k_overlay *ov, const char *shm_path
     memset(p, 0, sz);
     ov->cursor_shm = p;
     ov->cursor_shm_size = sz;
+    /* Keep the guard enabled for the whole nested session, not just while
+     * the editor is open: clicking a native Wayland launcher window must not
+     * make a fullscreen X11 game auto-minimize. */
+    __atomic_store_n(&((struct t2k_nested_cursor_shm *)p)->guard_xwayland_focus,
+                     1u, __ATOMIC_RELEASE);
     ov->nested_input = true;
     /* Start with the software cursor hidden; it appears on the first real
      * pointer movement and auto-hides again after idle timeout. */

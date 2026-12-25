@@ -2104,6 +2104,21 @@ def key_sender(send: Callable[[str], None]) -> Gtk.Widget:
     clear.connect("clicked", reset)
     submit.connect("clicked", lambda _b: send(_combo_semantic(selected)))
     box.append(actions)
+    mouse = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, homogeneous=True)
+    for token, label in (
+        ("left_button", tr('左键')),
+        ("right_button", tr('右键')),
+        ("middle_button", tr('中键')),
+        ("wheel_up", tr('滚轮↑')),
+        ("wheel_down", tr('滚轮↓')),
+    ):
+        button = Gtk.Button(label=label)
+        button.add_css_class("t2k-panels-key")
+        button.set_size_request(-1, 37)
+        button.set_tooltip_text(f"{label}（mouse:{token}）")
+        button.connect("clicked", lambda _b, t=token: send("mouse:" + t))
+        mouse.append(button)
+    box.append(mouse)
     box.append(_keyboard_grid(setup))
     return box
 
