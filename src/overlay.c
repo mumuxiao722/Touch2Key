@@ -2072,6 +2072,14 @@ static void destroy_soft_cursor(struct t2k_overlay *ov)
 static void hide_soft_cursor(struct t2k_overlay *ov)
 {
     if (!ov) return;
+    /* The in-game menu always owns a visible pointer: neither hide-on-touch
+     * nor the idle timeout may hide it while the GTK UI is open. */
+    if (ov->editing) {
+        ov->soft_cursor_hidden = false;
+        ov->soft_cursor_auto_hidden = false;
+        ov->soft_cursor_touch_hidden = false;
+        return;
+    }
     if (ov->soft_cursor_touch_hidden && ov->nested_input && ov->cursor_shm) {
         struct t2k_nested_cursor_shm *shm =
             (struct t2k_nested_cursor_shm *)ov->cursor_shm;
@@ -3034,6 +3042,12 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
     if (!im) return;
     bool hidden_cursor = xcursor_image_is_hidden(im);
     ov->xwayland_input_focus = xwayland_has_input_focus();
+    /* XFixes describes the XWayland root cursor even while a native Wayland
+     * window (PrismLauncher, the launcher, etc.) owns focus.  A hidden or
+     * stale X cursor must not hide the overlay pointer in that case; only a
+     * focused XWayland game in pointer-lock mode hides the cursor. */
+    if (!ov->xwayland_input_focus)
+        hidden_cursor = false;
     bool was_hidden = ov->x_cursor_hidden;
     bool xptr_changed = false;
     if (g_xptr_valid) {
@@ -3148,6 +3162,14 @@ static void sync_xcursor_image(struct t2k_overlay *ov)
             ov->soft_cursor_touch_hidden = false;
             update_soft_cursor(ov, x, y);
         }
+    }
+    if (!ov->xwayland_input_focus) {
+        /* A native Wayland window owns focus.  XFixes still reports the
+         * XWayland root cursor here (often blank or stale from the locked
+         * game); copying it would make the overlay pointer invisible.  Keep
+         * the last visible software-cursor image instead. */
+        g_x11_free(im);
+        return;
     }
     bool valid = im->width > 0 && im->height > 0 &&
                  im->width < 512 && im->height < 512 && im->pixels;
@@ -3276,7 +3298,7 @@ void t2k_overlay_poll_soft_cursor(struct t2k_overlay *ov)
     if (ov->last_soft_poll_ms && now < ov->last_soft_poll_ms + 8) return;
     ov->last_soft_poll_ms = now;
     sync_soft_cursor_from_shared(ov);
-    if (!ov->compositor_cursor && !ov->soft_cursor_hidden &&
+    if (!ov->editing && !ov->compositor_cursor && !ov->soft_cursor_hidden &&
         !ov->soft_cursor_touch_hidden && !ov->x_cursor_hidden &&
         ov->cursor_idle_hide_ms > 0 && ov->cursor_last_motion_ms != 0 &&
         now > ov->cursor_last_motion_ms + ov->cursor_idle_hide_ms) {
@@ -4528,11 +4550,6 @@ int t2k_overlay_enable_nested_input(struct t2k_overlay *ov, const char *shm_path
     memset(p, 0, sz);
     ov->cursor_shm = p;
     ov->cursor_shm_size = sz;
-    /* Keep the guard enabled for the whole nested session, not just while
-     * the editor is open: clicking a native Wayland launcher window must not
-     * make a fullscreen X11 game auto-minimize. */
-    __atomic_store_n(&((struct t2k_nested_cursor_shm *)p)->guard_xwayland_focus,
-                     1u, __ATOMIC_RELEASE);
     ov->nested_input = true;
     /* Start with the software cursor hidden; it appears on the first real
      * pointer movement and auto-hides again after idle timeout. */

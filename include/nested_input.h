@@ -36,10 +36,11 @@ struct t2k_nested_cursor_shm {
     int32_t valid;
     int32_t x_q8;
     int32_t y_q8;
-    /* Nested sessions suppress XWayland deactivation while focus moves to
-     * native Wayland windows (Touch2Key UI, launcher windows, etc.).  This
-     * keeps fullscreen GLFW/X11 games from auto-iconifying themselves and
-     * handing focus to the launcher behind them. */
+    /* Set while Touch2Key's in-game UI owns keyboard focus.  The wlscale
+     * shim then suppresses XWayland focus-loss notifications so fullscreen
+     * GLFW/X11 games do not auto-iconify themselves while the overlay UI is
+     * open.  Cleared after the UI closes so ordinary window switching
+     * releases XWayland input focus and pointer locks. */
     uint32_t guard_xwayland_focus;
 };
 

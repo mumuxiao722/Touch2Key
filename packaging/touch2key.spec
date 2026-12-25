@@ -86,6 +86,18 @@ install -pm 0644 third_party/usbip-server/LICENSE %{buildroot}%{_licensedir}/%{n
 - Keep touchpad-relative drags in QuickMenu while making short taps click
   the visible menu button under the finger
 - Disable nested wlroots explicit sync to avoid XWayland flicker/tearing
+- Keep the QuickMenu pointer always visible (ignore hide-on-touch and idle
+  auto-hide there), track direct-touch cursor in modes 2/3, and drop numeric
+  prefixes from touch-mode buttons
+- Release XWayland focus/pointer lock after the in-game UI closes so switching
+  to another window frees the cursor for that window, update the QuickMenu
+  window list live as windows appear or disappear, keep the software cursor
+  visible while a native Wayland window is focused (without overwriting the
+  software cursor image from the unfocused XWayland cursor), avoid reactivating
+  the previous window during a window switch, disable the nested labwc root
+  desktop menu so blank-area clicks do not open the compositor menu, and make
+  Open Window invoke the system application chooser and launch entries via
+  gio/desktop-file activation
 
 * Thu Dec 24 2026 touch2key maintainers <noreply@example.invalid> - 0.1.1-1
 - Reduce overlay redraw and SHM upload work with cached controls,

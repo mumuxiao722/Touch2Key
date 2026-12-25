@@ -189,6 +189,8 @@ struct inner_runtime {
     double editor_tap_x, editor_tap_y;
     uint64_t editor_tap_ms;
     bool editor_tap_moved;
+    char windows_file[PATH_MAX];
+    uint64_t windows_next_update_ms;
     uint64_t editor_refocus_ms;
     struct {
         struct t2k_control *ctl;
@@ -755,7 +757,11 @@ static void ov_touch_down(void *ud, int id, double x, double y)
         if (rt->editor_pressed) return;
         rt->editor_touch = id;
         rt->editor_pressed = true;
+        rt->vcur_x = x;
+        rt->vcur_y = y;
+        rt->vcur_init = true;
         t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
+        t2k_overlay_track_cursor(&rt->overlay, x, y);
         t2k_overlay_vpointer_button(&rt->overlay, BTN_LEFT, true);
         return;
     }
@@ -834,8 +840,13 @@ static void ov_touch_move(void *ud, int id, double x, double y)
         }
         if (rt->editor_pressed && rt->editor_touch == id &&
             (rt->native_layer_shell ||
-             t2k_overlay_editor_focused(&rt->overlay)))
+             t2k_overlay_editor_focused(&rt->overlay))) {
+            rt->vcur_x = x;
+            rt->vcur_y = y;
+            rt->vcur_init = true;
             t2k_overlay_vpointer_motion_absolute(&rt->overlay, x, y);
+            t2k_overlay_track_cursor(&rt->overlay, x, y);
+        }
         return;
     }
     if (rt->drag.ctl && rt->drag.id == id) {
@@ -1573,12 +1584,61 @@ static void release_layout_inputs(struct inner_runtime *rt)
     rt->npbtn = 0;
 }
 
+static int build_windows_text(const struct t2k_overlay *ov, char *buf, size_t cap)
+{
+    struct t2k_toplevel_entry wins[T2K_OVERLAY_TOPLEVEL_MAX];
+    int nw = t2k_overlay_toplevel_snapshot(ov, wins, T2K_OVERLAY_TOPLEVEL_MAX);
+    size_t woff = 0;
+    if (cap) buf[0] = '\0';
+    for (int wi = 0; wi < nw; wi++) {
+        char title[128], app[128];
+        snprintf(title, sizeof(title), "%s", wins[wi].title);
+        snprintf(app, sizeof(app), "%s", wins[wi].app_id);
+        for (char *p = title; *p; p++)
+            if ((unsigned char)*p < 0x20) *p = ' ';
+        for (char *p = app; *p; p++)
+            if ((unsigned char)*p < 0x20) *p = ' ';
+        int wrote = snprintf(buf + woff, cap - woff,
+                             "%llu\t%d\t%s\t%s\n",
+                             (unsigned long long)wins[wi].id,
+                             (wins[wi].activated ? 1 : 0) |
+                             (wins[wi].minimized ? 2 : 0),
+                             app, title);
+        if (wrote < 0 || (size_t)wrote >= cap - woff) break;
+        woff += (size_t)wrote;
+    }
+    return (int)woff;
+}
+
+static void write_windows_file(struct inner_runtime *rt, const char *text)
+{
+    if (!rt || !rt->windows_file[0]) return;
+    char tmp[PATH_MAX + 8];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", rt->windows_file) >= (int)sizeof(tmp))
+        return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    size_t len = strlen(text);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, text + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    if (rename(tmp, rt->windows_file) < 0) unlink(tmp);
+}
+
 static void edit_begin(struct inner_runtime *rt, const char *path)
 {
     bool settings = rt->editor_request == 2;
     bool confirm_exit = rt->editor_request == 4;
     bool menu = rt->editor_request == 3 || confirm_exit;
     rt->editor_request = 0;
+    rt->windows_file[0] = '\0';
     const char *dest = t2k_edit_target(path);
     if (!dest && !menu) { T2K_ERR("editor: no writable layout path"); return; }
     int pair[2] = { -1, -1 };
@@ -1588,6 +1648,16 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
     }
     release_layout_inputs(rt);
     bool send_keys = menu && t2k_overlay_mark_menu_target(&rt->overlay);
+    char winbuf[8192];
+    winbuf[0] = '\0';
+    if (menu) {
+        build_windows_text(&rt->overlay, winbuf, sizeof(winbuf));
+        snprintf(rt->windows_file, sizeof(rt->windows_file),
+                 "%s/touch2key-windows-%d.txt", runtime_dir(),
+                 (int)getpid());
+        write_windows_file(rt, winbuf);
+        rt->windows_next_update_ms = t2k_mono_ms() + 120;
+    }
     pid_t pid = fork();
     if (!pid) {
         t2k_child_setup();
@@ -1608,30 +1678,8 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
             setenv("T2K_CONFIRM_EXIT", confirm_exit ? "1" : "0", 1);
             if (rt->confirm_delete[0])
                 setenv("T2K_CONFIRM_DELETE", rt->confirm_delete, 1);
-            struct t2k_toplevel_entry wins[T2K_OVERLAY_TOPLEVEL_MAX];
-            int nw = t2k_overlay_toplevel_snapshot(&rt->overlay, wins,
-                                                   T2K_OVERLAY_TOPLEVEL_MAX);
-            char winbuf[8192];
-            size_t woff = 0;
-            winbuf[0] = '\0';
-            for (int wi = 0; wi < nw; wi++) {
-                char title[128], app[128];
-                snprintf(title, sizeof(title), "%s", wins[wi].title);
-                snprintf(app, sizeof(app), "%s", wins[wi].app_id);
-                for (char *p = title; *p; p++)
-                    if ((unsigned char)*p < 0x20) *p = ' ';
-                for (char *p = app; *p; p++)
-                    if ((unsigned char)*p < 0x20) *p = ' ';
-                int wrote = snprintf(winbuf + woff, sizeof(winbuf) - woff,
-                                     "%llu\t%d\t%s\t%s\n",
-                                     (unsigned long long)wins[wi].id,
-                                     (wins[wi].activated ? 1 : 0) |
-                                     (wins[wi].minimized ? 2 : 0),
-                                     app, title);
-                if (wrote < 0 || (size_t)wrote >= sizeof(winbuf) - woff) break;
-                woff += (size_t)wrote;
-            }
             setenv("T2K_WINDOWS", winbuf, 1);
+            setenv("T2K_WINDOWS_FILE", rt->windows_file, 1);
         }
         setenv("T2K_EDITOR_NESTED", rt->nested_touch_fd >= 0 ? "1" : "", 1);
         setenv("T2K_LAUNCHES_GAME", rt->launches_game ? "1" : "0", 1);
@@ -1648,6 +1696,10 @@ static void edit_begin(struct inner_runtime *rt, const char *path)
     if (menu) close(pair[1]);
     if (pid < 0) {
         if (menu) close(pair[0]);
+        if (rt->windows_file[0]) {
+            unlink(rt->windows_file);
+            rt->windows_file[0] = '\0';
+        }
         T2K_ERR("editor: fork failed: %s", strerror(errno));
         return;
     }
@@ -1713,9 +1765,9 @@ static bool edit_finish(struct inner_runtime *rt)
     rt->editor_pid = 0;
     rt->overlay.editing = false;
     rt->overlay.pending_redraw = true;
+    t2k_overlay_set_xwayland_focus_guard(&rt->overlay, false);
     t2k_input_release_all(&rt->input);
     rt->input.touchpad_only = false;
-    t2k_overlay_restore_menu_target(&rt->overlay);
     rt->overlay.pending_redraw = true;
     rt->editor_pressed = false;
     rt->editor_tap_valid = false;
@@ -1724,6 +1776,10 @@ static bool edit_finish(struct inner_runtime *rt)
     t2k_overlay_touch_gate_clear(&rt->overlay);
     rt->overlay.gate_discard_before_us = t2k_mono_us();
     t2k_overlay_reset_touch_state(&rt->overlay);
+    if (rt->windows_file[0]) {
+        unlink(rt->windows_file);
+        rt->windows_file[0] = '\0';
+    }
     if (rt->menu_fd >= 0) {
         /* Read one complete command only after a deliberate menu choice.
          * Closing, crashing or saving from the editor cannot switch files. */
@@ -1736,8 +1792,16 @@ static bool edit_finish(struct inner_runtime *rt)
         }
         close(rt->menu_fd);
         rt->menu_fd = -1;
-        if (rt->menu_command[0]) return false;
+        if (rt->menu_command[0]) {
+            /* A window switch activates the chosen toplevel directly; do not
+             * first reactivate the previous window (that re-focus race makes
+             * a minimized game flash back up and immediately minimize). */
+            if (strncmp(rt->menu_command, "window ", 7))
+                t2k_overlay_restore_menu_target(&rt->overlay);
+            return false;
+        }
     }
+    t2k_overlay_restore_menu_target(&rt->overlay);
     if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         T2K_INFO("editor closed without applying (status=%d)", status);
         return false;
@@ -2443,6 +2507,13 @@ static int run_inner(struct t2k_run_opts opts, bool inside_process)
         if (rt->editor_request && !session_paused && !rt->editor_pid)
             edit_begin(rt, opts.config_path);
         if (rt->editor_pid && edit_finish(rt)) editor_saved = true;
+        if (rt->editor_pid && rt->windows_file[0] &&
+            now >= rt->windows_next_update_ms) {
+            rt->windows_next_update_ms = now + 120;
+            char winbuf[8192];
+            build_windows_text(&rt->overlay, winbuf, sizeof(winbuf));
+            write_windows_file(rt, winbuf);
+        }
         if (rt->editor_pid > 0 && !session_paused && !rt->editor_request &&
             !t2k_overlay_editor_focused(&rt->overlay) && now >= rt->editor_refocus_ms) {
             rt->editor_refocus_ms = now + 250;
@@ -3454,6 +3525,17 @@ static int run_nested_labwc(const struct t2k_run_opts *opts)
                     "  </keyboard>\n"
                     "  <mouse>\n"
                     "    <default />\n"
+                    "    <context name=\"Root\">\n"
+                    "      <mousebind button=\"Left\" action=\"Press\">\n"
+                    "        <action name=\"None\" />\n"
+                    "      </mousebind>\n"
+                    "      <mousebind button=\"Right\" action=\"Press\">\n"
+                    "        <action name=\"None\" />\n"
+                    "      </mousebind>\n"
+                    "      <mousebind button=\"Middle\" action=\"Press\">\n"
+                    "        <action name=\"None\" />\n"
+                    "      </mousebind>\n"
+                    "    </context>\n"
                     "    <context name=\"Client\">\n"
                     "      <mousebind button=\"Left\" action=\"Press\">\n"
                     "        <action name=\"None\" />\n"

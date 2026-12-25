@@ -5,6 +5,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 import uuid
 import os
 from pathlib import Path
@@ -25,8 +27,8 @@ MODES = []
 
 
 def refresh_translations() -> None:
-    MODES[:] = [("touchpad", tr('1  触控板')), ("touchscreen", tr('2  直接点击')),
-                ("touchscreen_blocked", tr('3  仅按键'))]
+    MODES[:] = [("touchpad", tr('触控板')), ("touchscreen", tr('直接点击')),
+                ("touchscreen_blocked", tr('仅按键'))]
 
 
 refresh_translations()
@@ -205,7 +207,7 @@ def _desktop_application_entries():
             if not argv:
                 continue
             seen.add(name)
-            entries.append((title, name[:-8], shlex.join(argv)))
+            entries.append((title, name[:-8], path, shlex.join(argv)))
     entries.sort(key=lambda item: (item[0].casefold(), item[1]))
     return entries
 
@@ -326,6 +328,103 @@ def prepare_sway_x11_window(window):
     window.connect("realize", on_realize)
     window.connect("map", on_map)
     return True
+
+
+_APP_CHOOSER_HELPER = r"""
+import json, os, shutil, subprocess, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as stream:
+        apps = json.load(stream)
+except Exception:
+    apps = []
+try:
+    os.unlink(path)
+except OSError:
+    pass
+if not apps:
+    raise SystemExit(1)
+labels = [app["label"] for app in apps]
+by_label = {app["label"]: app for app in apps}
+selected = None
+def run_pick(argv, input_text=None):
+    try:
+        result = subprocess.run(
+            argv,
+            input=input_text,
+            stdin=None if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    text = result.stdout.strip()
+    return text.splitlines()[0] if text else None
+if shutil.which("zenity"):
+    selected = run_pick(
+        ["zenity", "--list", "--title=Touch2Key", "--column=Application",
+         "--hide-header", "--width=520", "--height=600"] + labels)
+elif shutil.which("yad"):
+    selected = run_pick(
+        ["yad", "--list", "--title=Touch2Key", "--column=Application",
+         "--no-headers", "--width=520", "--height=600"] + labels)
+elif shutil.which("kdialog"):
+    argv = ["kdialog", "--title", "Touch2Key", "--menu", "Select application"]
+    for app in apps:
+        argv.extend([app["label"], app["label"]])
+    selected = run_pick(argv)
+else:
+    text = "\n".join(labels) + "\n"
+    for tool, argv in (
+        ("rofi", ["rofi", "-dmenu", "-i", "-p", "Touch2Key"]),
+        ("wofi", ["wofi", "--dmenu", "--prompt", "Touch2Key"]),
+        ("fuzzel", ["fuzzel", "--dmenu", "--prompt", "Touch2Key"]),
+    ):
+        if shutil.which(tool):
+            selected = run_pick(argv, text)
+            break
+if not selected:
+    raise SystemExit(0)
+app = by_label.get(selected)
+if not app:
+    for label in labels:
+        if selected == label or selected.startswith(label):
+            app = by_label[label]
+            break
+if not app:
+    raise SystemExit(0)
+env = os.environ.copy()
+gio = shutil.which("gio")
+if gio and app.get("path"):
+    try:
+        if subprocess.call([gio, "launch", app["path"]], env=env,
+                           stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL) == 0:
+            raise SystemExit(0)
+    except OSError:
+        pass
+for tool in ("gtk4-launch", "gtk-launch"):
+    launcher = shutil.which(tool)
+    if launcher and app.get("id"):
+        try:
+            if subprocess.call([launcher, app["id"]], env=env,
+                               stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL) == 0:
+                raise SystemExit(0)
+        except OSError:
+            pass
+if app.get("command"):
+    subprocess.Popen(["/bin/sh", "-c", app["command"]], env=env,
+                     stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+"""
 
 
 class QuickMenu(Gtk.ApplicationWindow):
@@ -508,7 +607,14 @@ class QuickMenu(Gtk.ApplicationWindow):
         self.back()
         return True
 
+    def _cancel_windows_timer(self):
+        timer = getattr(self, "_windows_timer", 0)
+        if timer:
+            GLib.source_remove(timer)
+            self._windows_timer = 0
+
     def page(self, title, back, *, width=392):
+        self._cancel_windows_timer()
         self.back = back
         self.panel_width = width
         self.viewport.set_max_content_width(width + 37)
@@ -586,10 +692,19 @@ class QuickMenu(Gtk.ApplicationWindow):
         if error:
             self.message(error)
 
-    def windows(self):
-        self.page(tr('窗口切换'), self.home)
-        self.note(tr('选择要切换的窗口'))
-        raw = os.environ.get("T2K_WINDOWS", "")
+    def _windows_text(self):
+        path = os.environ.get("T2K_WINDOWS_FILE", "")
+        if path:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as stream:
+                    return stream.read()
+            except OSError:
+                pass
+        return os.environ.get("T2K_WINDOWS", "")
+
+    def _render_windows(self, raw):
+        while self.body.get_first_child():
+            self.body.remove(self.body.get_first_child())
         rows = []
         for line in raw.splitlines():
             parts = line.split("\t", 3)
@@ -623,21 +738,55 @@ class QuickMenu(Gtk.ApplicationWindow):
                 "suggested-action" if flags & 1 else None,
             ))
 
+    def windows(self):
+        self.page(tr('窗口切换'), self.home)
+        self.note(tr('选择要切换的窗口'))
+        self._windows_raw = None
+
+        def refresh():
+            if not self.get_mapped():
+                return False
+            raw = self._windows_text()
+            if raw != self._windows_raw:
+                self._windows_raw = raw
+                self._render_windows(raw)
+            return True
+
+        refresh()
+        self._windows_timer = GLib.timeout_add(250, refresh)
+
     def open_window(self):
-        self.page(tr('打开窗口'), self.home)
-        self.note(tr('选择要打开的应用'))
         entries = _desktop_application_entries()
         if not entries:
-            self.note(tr('没有可打开的应用'))
+            self.message(tr('没有可打开的应用'))
             return
-        for title, _app_id, command in entries[:160]:
-            self.body.append(self.button(
-                title, lambda c=command: self.launch_application(c)))
-
-    def launch_application(self, command):
+        items = []
+        used = set()
+        for title, app_id, path, command in entries[:200]:
+            label = title
+            if label in used:
+                label = f"{title} [{app_id}]"
+            while label in used:
+                label += " "
+            used.add(label)
+            items.append({"label": label, "id": app_id,
+                          "path": path, "command": command})
+        fd = -1
+        applist = ""
+        try:
+            fd, applist = tempfile.mkstemp(prefix="touch2key-apps-",
+                                           suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(items, stream, ensure_ascii=False)
+            fd = -1
+        except OSError as exc:
+            if fd >= 0:
+                os.close(fd)
+            self.message(str(exc))
+            return
         try:
             subprocess.Popen(
-                ["/bin/sh", "-c", command],
+                [sys.executable, "-c", _APP_CHOOSER_HELPER, applist],
                 cwd=os.path.expanduser("~"),
                 env=os.environ.copy(),
                 stdin=subprocess.DEVNULL,
@@ -646,6 +795,10 @@ class QuickMenu(Gtk.ApplicationWindow):
                 start_new_session=True,
             )
         except OSError as exc:
+            try:
+                os.unlink(applist)
+            except OSError:
+                pass
             self.message(str(exc))
             return
         self.dismiss()
